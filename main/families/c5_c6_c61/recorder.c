@@ -68,8 +68,6 @@ static const uint8_t frame_blks[] = {0, 0, 16, 32, 32, 32};
 static const uint8_t power_step[] = {0, 0, 8, 4, 4, 4};
 #define MAX_BLKS   ((HALF + LATE_LIMIT + 64u + (PAD + 1u) * BLK) / BLK + 1u)
 #define SCALES     12u  /* step sizes for 4-bit samples: 2 * sqrt(2)^k, in units of the 10-bit samples */
-#define DC_MAX     127  /* largest DC offset the 4-bit tables can take off */
-#define LEVELS     (2u * (512u + DC_MAX + 1u))
 #define DMA_CYCLES_PER_BYTE 9 /* to PSRAM at 80 MHz quad: about 35 MB/s, with margin */
 #define STASH      ((PAD + 1u) * BLK)
 
@@ -99,6 +97,12 @@ typedef struct {
     uint8_t scale[32]; /* one a block, 4-bit samples only */
 } frame_t;
 
+/* A 4-bit scale: code = (sample * mul / 1024 + bias) / 256, limited to 0-15. */
+typedef struct {
+    int32_t mul, bias_i, bias_q;
+    uint32_t limit; /* square of the largest value it is meant for */
+} scale_t;
+
 typedef struct {
     unsigned rate, hz, bits;
     unsigned burst; /* blocks to keep of each burst, 0 = all */
@@ -121,6 +125,7 @@ typedef struct {
     dma_descriptor_t out[3], in[4];
     uint8_t hot[MAX_BLKS + PAD + 2]; /* bit 0: over the squelch, bit 1: keep, from bit 2: scale */
     rec_config_t cfg;
+    scale_t scale[SCALES];
     /* result */
     uint32_t fail, detail, units, late_max, frames, slice_max, lost, fifo_max, unfinished;
     uint64_t index, kept, elapsed_us, sent;
@@ -146,8 +151,6 @@ static const recorder_hooks_t *hook;
 static rec_t *R;
 static uint8_t *fifo;
 static uint32_t fifo_size;
-static uint8_t *nibble;   /* [SCALES][LEVELS]: a sample less its DC offset -> 4-bit code; in PSRAM, read through the cache */
-static uint8_t *scale_of; /* [LEVELS / 2]: a block's largest value -> scale */
 static gdma_channel_handle_t dma_tx, dma_rx;
 static int dma_ch;
 static SemaphoreHandle_t finished;
@@ -260,14 +263,14 @@ IRAM_ATTR __attribute__((noinline)) static uint32_t block_pack(const uint32_t *p
     return sum;
 }
 
-/* As block_power(), and the largest value looked at. */
+/* As block_power(), and the square of the largest value looked at. */
 IRAM_ATTR __attribute__((noinline)) static uint32_t block_level(const uint32_t *p, unsigned step, int dc_i, int dc_q, uint32_t *peak) {
     uint32_t sum = 0, top = 0;
     for (const uint32_t *end = p + BLK; p < end; p += step) {
         uint32_t w = *p;
         int32_t i = ((int32_t)(w << 22) >> 22) - dc_i, q = ((int32_t)(w << 12) >> 22) - dc_q;
-        sum += (uint32_t)(i * i) + (uint32_t)(q * q);
-        uint32_t a = i < 0 ? -i : i, b = q < 0 ? -q : q;
+        uint32_t a = i * i, b = q * q;
+        sum += a + b;
         if (a > top) top = a;
         if (b > top) top = b;
     }
@@ -275,32 +278,41 @@ IRAM_ATTR __attribute__((noinline)) static uint32_t block_level(const uint32_t *
     return sum;
 }
 
-/* 4-bit I (low half of the byte) and -Q, by table. In place. ti, tq: the scale's table, at the DC offset. */
-IRAM_ATTR __attribute__((noinline)) static uint32_t block_pack4(const uint32_t *p, uint32_t *out, const uint8_t *ti, const uint8_t *tq) {
-#define CODE(w) ((uint32_t)ti[(int32_t)((w) << 22) >> 22] | (uint32_t)tq[(int32_t)((w) << 12) >> 22] << 4)
+/* 4-bit I (low half of the byte) and -Q. In place. Arithmetic only: tables in PSRAM were too slow for 8 MS/s. */
+IRAM_ATTR __attribute__((noinline)) static uint32_t block_pack4(const uint32_t *p, uint32_t *out, const scale_t *s) {
+    const int32_t mul = s->mul, bi = s->bias_i, bq = s->bias_q;
     uint32_t sum = 0;
+    /* A sample's 10 bits at the top of the word are the sample times 2^22, so the high word of the product is sample * mul / 1024.
+     * Below -Q sit the bits of I, less than one unit. */
+#define HIGH(x) ((int32_t)(((int64_t)(int32_t)(x) * mul) >> 32))
+#define LIMIT(c) do { if (__builtin_expect((uint32_t)(c) > 15, 0)) (c) = (c) < 0 ? 0 : 15; } while (0)
+#define CODE(x, w) do { int32_t i = (HIGH((w) << 22) + bi) >> 8, q = (HIGH((w) << 12) + bq) >> 8; LIMIT(i); LIMIT(q); (x) = i | q << 4; } while (0)
     for (const uint32_t *end = p + BLK; p < end; p += 4) {
-        uint32_t a = p[0], b = p[1], c = p[2], d = p[3];
-        uint32_t x = CODE(a) | CODE(b) << 8 | CODE(c) << 16 | CODE(d) << 24;
+        uint32_t a = p[0], b = p[1], c = p[2], d = p[3], x, y;
+        CODE(x, a);
+        CODE(y, b);
+        x |= y << 8;
+        CODE(y, c);
+        x |= y << 16;
+        CODE(y, d);
+        x |= y << 24;
         *out++ = x;
         sum += x;
     }
-    return sum;
 #undef CODE
+#undef LIMIT
+#undef HIGH
+    return sum;
 }
 
 /* Codes 0 to 15 stand for -7.5 to 7.5 steps. The squelch looks at every fourth sample only, so leave 15 % above its peak. */
-static void make_tables(void) {
-    for (unsigned k = 0; k < SCALES; k++) {
-        const float step = 2 * powf(2, k / 2.0f);
-        for (unsigned j = 0; j < LEVELS; j++) {
-            int code = (int)floorf(((int)j - (int)(LEVELS / 2)) / step) + 8;
-            nibble[k * LEVELS + j] = code < 0 ? 0 : code > 15 ? 15 : code;
-        }
-    }
-    for (unsigned j = 0, k = 0; j < LEVELS / 2; j++) {
-        while (k < SCALES - 1 && 8 * 2 * powf(2, k / 2.0f) < j * 1.15f) k++;
-        scale_of[j] = k;
+static void make_scales(scale_t *s, int dc_i, int dc_q) {
+    for (unsigned k = 0; k < SCALES; k++, s++) {
+        const float step = 2 * powf(2, k / 2.0f), top = 8 * step / 1.15f;
+        s->mul = lrintf(262144 / step);
+        s->bias_i = lrintf(2048 - dc_i * 256 / step);
+        s->bias_q = lrintf(2048 - dc_q * 256 / step);
+        s->limit = k == SCALES - 1 ? UINT32_MAX : (uint32_t)(top * top);
     }
 }
 
@@ -394,7 +406,9 @@ static void work(void) {
         if (R->cfg.bits == 4) {
             for (; R->at < end; R->at++) {
                 uint32_t peak, power = block_level(R->p + R->at * BLK, power_step[R->cfg.rate], R->cfg.dc_i, R->cfg.dc_q, &peak);
-                R->hot[R->at] = (!R->cfg.threshold || power > R->cfg.threshold) | scale_of[peak] << 2;
+                unsigned k = peak > R->scale[5].limit ? 6 : 0;
+                while (peak > R->scale[k].limit) k++;
+                R->hot[R->at] = (!R->cfg.threshold || power > R->cfg.threshold) | k << 2;
             }
         } else for (; R->at < end; R->at++)
             R->hot[R->at] = !R->cfg.threshold ||
@@ -419,7 +433,10 @@ static void work(void) {
                     R->quiet = 0;
                 } else if (++R->quiet >= PAD)
                     R->run = 0;
-                if (R->run > R->cfg.burst) near = false;
+                if (R->run > R->cfg.burst) {
+                    near = false;
+                    R->hang = 0; /* nothing of its end either */
+                }
             }
             if (near) R->hot[j] |= 2;
         }
@@ -435,10 +452,9 @@ static void work(void) {
         }
         for (unsigned k = 0; k < 4 && R->f_done < R->f_blks; k++, R->f_done++) {
             unsigned b = R->f_first + R->f_done;
-            if (R->cfg.bits == 4) {
-                const uint8_t *t = nibble + (R->hot[b] >> 2) * LEVELS + LEVELS / 2;
-                R->f_sum += block_pack4(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK), t - R->cfg.dc_i, t - R->cfg.dc_q);
-            } else
+            if (R->cfg.bits == 4)
+                R->f_sum += block_pack4(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK), &R->scale[R->hot[b] >> 2]);
+            else
                 R->f_sum += block_pack(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK * 2));
         }
         if (R->f_done == R->f_blks) R->staged = true;
@@ -667,10 +683,6 @@ static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
     }
     c->dc_i = (int)lrintf((float)si / n);
     c->dc_q = (int)lrintf((float)sq / n);
-    if (c->bits == 4) { /* what the tables reach; the host adds the same back */
-        c->dc_i = c->dc_i > DC_MAX ? DC_MAX : c->dc_i < -DC_MAX ? -DC_MAX : c->dc_i;
-        c->dc_q = c->dc_q > DC_MAX ? DC_MAX : c->dc_q < -DC_MAX ? -DC_MAX : c->dc_q;
-    }
     uint32_t *power = (uint32_t *)d; /* in place: block j's result lands in words already read */
     for (unsigned j = 0; j < blocks; j++) power[j] = block_power(d + j * BLK, step, c->dc_i, c->dc_q);
     qsort(power, blocks, sizeof(*power), by_value);
@@ -697,6 +709,7 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, 
     R = s.p;
     memset(R, 0, sizeof(*R));
     R->cfg = c;
+    make_scales(R->scale, c.dc_i, c.dc_q);
     R->progress = esp_timer_get_time();
     unsigned saved[2];
     hook->prepare(saved);
@@ -798,11 +811,6 @@ bool recorder_command(const char *line) {
 
 void recorder_init(const recorder_hooks_t *hooks) {
     hook = hooks;
-    if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < 131072) return;
-    nibble = heap_caps_malloc(SCALES * LEVELS + LEVELS / 2, MALLOC_CAP_SPIRAM);
-    if (!nibble) return;
-    scale_of = nibble + SCALES * LEVELS;
-    make_tables();
     size_t size = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
     if (size < 65536) return;
     size = (size - 256) & ~31u;
