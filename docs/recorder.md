@@ -35,7 +35,7 @@ Tuning, gain and bandwidth stay as set. Any byte from the host ends a recording 
 | 32 | 2N | int8 I, −Q pairs, as `CAP16` sends them |
 
 `RECEND`: `status` is `ok`, `late` (a bank switch came too late), `start` or `end` (a sample is missing at a switch) or `host` (nobody read for
-3 s). `samples` is the length of the run, `kept` what passed the squelch, `lost` what passed but could not be stored, `unfinished` how many
+3 s). `samples` is the length of the run (the last 128 to 191 samples received are held back for the squelch and not counted), `kept` what passed the squelch, `lost` what passed but could not be stored, `unfinished` how many
 halves ran out of CPU time.
 
 ## How it works

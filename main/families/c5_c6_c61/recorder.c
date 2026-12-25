@@ -121,7 +121,7 @@ typedef struct {
     uint64_t p_index;
     unsigned state, blks, decide, at, stash_n, hang, lost_pending;
     bool staged; /* a packed frame waits for the DMA */
-    unsigned f_first, f_blks, f_done, head_i;
+    unsigned f_first, f_blks, f_done, f_gain, head_i;
     uint32_t f_sum, seq;
     /* FIFO */
     uint32_t fifo_head, fifo_tail, fifo_used, store_bytes, fetch_bytes;
@@ -266,6 +266,7 @@ static void next_frame(void) {
     R->f_blks = n;
     R->f_done = 0;
     R->f_sum = 0;
+    R->f_gain = R->p[R->f_first * BLK] >> 20; /* now: packing overwrites it */
     R->at += n;
 }
 
@@ -297,7 +298,7 @@ static void store_frame(void) {
                             .seq = R->seq++,
                             .index = R->p_index + R->f_first * BLK,
                             .samples = samples,
-                            .gain = R->hot[MAX_BLKS + PAD + 1],
+                            .gain = R->f_gain,
                             .flags = R->lost_pending,
                             .sum = R->f_sum,
                             .lost = R->lost};
@@ -416,7 +417,6 @@ static void accept(unsigned b, unsigned first, unsigned n) {
     if (!b && first + n > RING) /* A's wrapped tail: append it (the engine leaves A's upper 64 KiB alone) */
         memcpy(p + RING, p, (first + n - RING) * 4);
     p += first;
-    R->hot[MAX_BLKS + PAD + 1] = p[0] >> 20;
     p -= R->stash_n;
     memcpy(p, R->stash, R->stash_n * 4);
     unsigned total = n + R->stash_n;
@@ -517,7 +517,7 @@ static void run(void) {
         start = cur ? TARGET_A : TARGET_B;
         cur = !cur;
         feed_watchdogs();
-        if (R->cfg.want && R->index >= R->cfg.want) break;
+        if (R->cfg.want && R->index - R->stash_n >= R->cfg.want) break;
         if (usb_serial_jtag_ll_rxfifo_data_available()) {
             R->by_host = true;
             break;
@@ -533,6 +533,7 @@ stop:
     __asm__ volatile("fence rw, rw" ::: "memory");
     (void)REG_READ(OWNER);
     R->elapsed_us = esp_timer_get_time() - t0;
+    R->index -= R->stash_n; /* held back for the squelch and never sent: not part of the recording */
     portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
 }
 
@@ -617,7 +618,11 @@ static void record(unsigned ms, unsigned rate, float squelch_db) {
     snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"fifo\":%" PRIu32 "}\n",
              hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, fifo_size);
     reply(h);
-    while (!usb_serial_jtag_ll_txfifo_writable()) {}
+    for (int64_t t0 = esp_timer_get_time(); !usb_serial_jtag_ll_txfifo_writable();)
+        if (esp_timer_get_time() - t0 > 1000000) { /* the host is gone: nobody to record for */
+            hook->restore(saved);
+            return;
+        }
     TaskHandle_t t = xTaskCreateStatic(recorder_task, "rec", sizeof(R->stack) / sizeof(StackType_t), NULL,
                                        uxTaskPriorityGet(NULL) + 1, R->stack, &R->tcb);
     xSemaphoreTake(finished, portMAX_DELAY);
@@ -675,7 +680,7 @@ static void usb_test(unsigned kib, unsigned mode) {
 out:
     snprintf(h, sizeof(h), "USBTESTEND %lld\n", (long long)(esp_timer_get_time() - t0));
     free(b);
-    while (!usb_serial_jtag_ll_txfifo_writable()) {}
+    for (t0 = esp_timer_get_time(); !usb_serial_jtag_ll_txfifo_writable() && esp_timer_get_time() - t0 < 1000000;) {}
     reply(h);
 }
 
