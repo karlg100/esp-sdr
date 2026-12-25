@@ -9,7 +9,7 @@ It needs a C5 with PSRAM (tested with an 8 MB ESP32-C5HR8) and the native USB po
 
 | Command | Meaning |
 | --- | --- |
-| `REC <ms> <rate_code> [squelch] [bits] [burst]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 10, 8 and 4 MS/s, which takes half the room. `burst` (needs a squelch): keep only about the first so many microseconds of each burst, rounded up to blocks of 64 samples; what is cut counts neither as kept nor as lost. `CAPS` lists `REC4` when `bits` and `burst` are known. |
+| `REC <ms> <rate_code> [squelch] [bits] [burst]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 8 and 4 MS/s, which takes half the room (10 MS/s is accepted, but a long signal loses about a third there). `burst` (needs a squelch): keep only about the first so many microseconds of each burst, rounded up to blocks of 64 samples; what is cut counts neither as kept nor as lost. `CAPS` lists `REC4` when `bits` and `burst` are known. |
 | `USBTEST <KiB> <mode>` | Speed test. Mode 0: the normal reply path. 1: LL write call without flushes. 2: register writes. |
 | `MEM?` | Free internal RAM, PSRAM and FIFO size, as JSON |
 
@@ -69,6 +69,10 @@ On a Seeed XIAO ESP32-C5 at 5731 MHz, 25 December 2026 (build `66d94c9`):
 | 8 MS/s, no squelch, 0.5 s | no sample lost, FIFO 92 % full |
 | 8 MS/s, 6 dB, 5 s of a TDMA audio link | 40.0 million samples, 2.48 million kept, none lost |
 | 20 MS/s, 8 dB, 3 s | 60.0 million samples, 2.86 million kept, 1,984 lost |
+| 4 bits, 8 MS/s, no squelch, 0.9 s (build `c3c3077`) | no sample lost |
+| 4 bits, 8 MS/s, 6 dB, 5 s of the same link playing music | 11.2 million kept, none lost; with 8 bits 4.7 million lost |
+| 4 bits, 4 MS/s, 6 dB, first 580 µs of each burst, 60 s | 42.9 million kept, none lost, 760 kB/s, FIFO at most 11 KB |
+| 4 bits, 10 MS/s, no squelch | a third lost: too little CPU time |
 | USB: normal replies / LL call / register writes | 1.02 / 0.76 / 1.01 MB/s |
 
 Free internal RAM falls by 16 KB with the first `SURVEY` (its tables stay allocated) and then stays put over further surveys and recordings.
