@@ -54,8 +54,8 @@ elseif(IDF_TARGET STREQUAL "esp32c5" OR IDF_TARGET STREQUAL "esp32c6" OR IDF_TAR
     if(IDF_TARGET STREQUAL "esp32c5")
         # 802.15.4 survey: hardware-tested on the C5 only. (The C6 also has the radio, but needs the same static-RAM
         # trimming and duplicate-symbol handling as the C5 before it links; see sdkconfig.defaults.esp32c5.)
-        list(APPEND sources "families/c5_c6_c61/zb_sniff.c" "families/c5_c6_c61/recorder.c")
-        list(APPEND dependencies ieee802154 esp_psram esp_driver_dma)
+        list(APPEND sources "families/c5_c6_c61/zb_sniff.c" "families/c5_c6_c61/recorder.c" "families/c5_c6_c61/spi_link.c")
+        list(APPEND dependencies ieee802154 esp_psram esp_driver_dma esp_driver_spi esp_mm)
     endif()
     if(IDF_TARGET STREQUAL "esp32c6" AND FILTER_REGISTER_PROBE)
         message(FATAL_ERROR "Filter register diagnostics are not characterized for C6")

@@ -1,4 +1,4 @@
-/* Gap-free I/Q recorder for the ESP32-C5: SRAM bank rotation -> packing and squelch -> PSRAM FIFO -> USB.
+/* Gap-free I/Q recorder for the ESP32-C5: SRAM bank rotation -> packing and squelch -> PSRAM FIFO -> USB or SPI.
  *
  * A snapshot (CAP16) fills 16,380 samples of SRAM, stops, and spends ~45 ms on USB: it hears 2-8 % of the time. Here the
  * dump engine never stops. It writes a 16,384-sample ring, and the memory behind the ring is swapped every 8192 samples
@@ -28,6 +28,7 @@
 #include <string.h>
 #include "burst_serial.h"
 #include "esp_attr.h"
+#include "esp_cache.h"
 #include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_psram.h"
@@ -44,6 +45,7 @@
 #include "soc/soc.h"
 #include "soc/timer_group_struct.h"
 #include "spectrum.h"
+#include "spi_link.h"
 
 #define BANK_A       0x40820000u
 #define BANK_B       0x40840000u
@@ -110,6 +112,7 @@ typedef struct {
 typedef struct {
     unsigned rate, hz, bits;
     unsigned burst; /* blocks to keep of each burst, 0 = all */
+    unsigned link;  /* 0: USB, 1: SPI, 2: SPI with early data */
     uint64_t want; /* samples, 0 = until the host sends a byte */
     uint32_t threshold; /* for block_power(), 0 = keep everything */
     int dc_i, dc_q;
@@ -124,7 +127,10 @@ typedef struct {
     StackType_t stack[2560];
     StaticTask_t tcb;
     uint32_t stash[STASH];
-    uint8_t tx[2][512] __attribute__((aligned(32)));
+    union { /* one way out per recording */
+        uint8_t tx[2][512] __attribute__((aligned(32)));
+        spi_link_t link;
+    };
     frame_t head[2] __attribute__((aligned(32)));
     dma_descriptor_t out[3], in[4];
     uint8_t hot[MAX_BLKS + PAD + 2]; /* bit 0: over the squelch, bit 1: keep, from bit 2: scale */
@@ -149,7 +155,7 @@ typedef struct {
     uint64_t cycles[5]; /* cycles: by state, and USB with DMA polling */
     int32_t cycles_left; /* until this half must be handed back */
     unsigned tx_len[2], tx_pos, tx_i, tx_fill;
-    int64_t progress;
+    int64_t progress, flush_at;
 } rec_t;
 _Static_assert(sizeof(rec_t) <= 8192, "must fit the spectrum's scratch memory");
 
@@ -249,6 +255,33 @@ static void usb_poll(void) {
         R->tx_len[R->tx_i] = R->tx_pos = 0;
         R->tx_i ^= 1;
     }
+}
+
+/* ---- FIFO -> SPI ---- */
+
+#define FLUSH_US 20000 /* a block goes out part full after this long */
+
+static void spi_poll(void) {
+    spi_link_t *l = &R->link;
+    if (l->armed) {
+        const int state = spi_link_poll(l);
+        if (state == SPI_LINK_WAITING) return;
+        if (state == SPI_LINK_SENT) {
+            R->fifo_tail = (R->fifo_tail + l->bytes) % fifo_size;
+            R->fifo_used -= l->bytes;
+            R->sent += l->bytes;
+            R->progress = esp_timer_get_time();
+            R->flush_at = R->progress + FLUSH_US;
+        }
+    }
+    if (!R->fifo_used) return;
+    if (R->fifo_used < SPI_LINK_PAYLOAD && esp_timer_get_time() < R->flush_at) return;
+    spi_link_arm(l, fifo, fifo_size, R->fifo_tail, R->fifo_used < SPI_LINK_PAYLOAD ? R->fifo_used : SPI_LINK_PAYLOAD);
+}
+
+static void out_poll(void) {
+    if (R->cfg.link) spi_poll();
+    else usb_poll();
 }
 
 /* ---- samples ---- */
@@ -632,7 +665,7 @@ static void run(void) {
                     work();
             }
             uint32_t c1 = esp_cpu_get_cycle_count();
-            usb_poll();
+            out_poll();
             uint32_t spent = esp_cpu_get_cycle_count() - c0;
             if (!other_ready) {
                 R->cycles[state < 4 ? state : 0] += c1 - c0;
@@ -697,9 +730,10 @@ static void drain(void) {
     int64_t yield_at = R->progress;
     while (R->state == ST_POWER || R->state == ST_SELECT || R->state == ST_PACK || R->dma != DMA_IDLE || R->fifo_used ||
            R->tx_len[0] || R->tx_len[1]) {
+        if (R->state == ST_IDLE || R->state == ST_READY) R->flush_at = 0; /* nothing more will come to fill a block */
         dma_poll();
         work();
-        usb_poll();
+        out_poll();
         int64_t now = esp_timer_get_time();
         if (now - R->progress > 3000000) {
             if (!R->fail) fail(FAIL_HOST, 1);
@@ -759,9 +793,9 @@ static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
 
 static const unsigned rates[] = {80000000, 40000000, 20000000, 10000000, 8000000, 4000000};
 
-static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, unsigned burst_us) {
+static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, unsigned burst_us, unsigned link) {
     static const char *const names[] = {"ok", "late", "start", "end", "host", "stall", "dma"};
-    rec_config_t c = {.rate = rate, .hz = rates[rate], .bits = bits, .want = (uint64_t)ms * (rates[rate] / 1000)};
+    rec_config_t c = {.rate = rate, .hz = rates[rate], .bits = bits, .link = link, .want = (uint64_t)ms * (rates[rate] / 1000)};
     if (burst_us) c.burst = (burst_us * (rates[rate] / 1000000) + BLK - 1) / BLK;
     float floor_dbfs;
     if (!measure(&c, squelch_db, &floor_dbfs)) return;
@@ -776,13 +810,15 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, 
     make_scales(R->scale, c.dc_i, c.dc_q);
     R->progress = esp_timer_get_time();
     unsigned saved[2];
+    if (link) spi_link_open(&R->link, link == 2, false); /* before the reply: the host then watches the ready line */
     hook->prepare(saved);
     char h[480];
-    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"burst_us\":%u,\"fifo\":%" PRIu32 "}\n",
-             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, bits, burst_us, fifo_size);
+    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"burst_us\":%u,\"spi\":%u,\"fifo\":%" PRIu32 "}\n",
+             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, bits, burst_us, link ? SPI_LINK_BLOCK : 0, fifo_size);
     reply(h);
     for (int64_t t0 = esp_timer_get_time(); !usb_serial_jtag_ll_txfifo_writable();)
         if (esp_timer_get_time() - t0 > 1000000) { /* the host is gone: nobody to record for */
+            if (link) spi_link_close(&R->link);
             hook->restore(saved);
             return;
         }
@@ -792,6 +828,8 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, 
     unsigned stack_left = uxTaskGetStackHighWaterMark(t);
     vTaskDelete(t);
     vTaskDelay(2); /* the idle task lets go of the static TCB */
+    const unsigned blocks = link ? R->link.seq : 0, cut = link ? R->link.cut : 0, starved = link ? R->link.starved : 0;
+    if (link) spi_link_close(&R->link);
     hook->restore(saved);
     bool heap_ok = !R->heap_hit && heap_caps_check_integrity_all(false);
     while (burst_serial_stop_requested()) {}
@@ -799,9 +837,10 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, 
              "RECEND {\"status\":\"%s\",\"detail\":%" PRIu32 ",\"halves\":%" PRIu32 ",\"samples\":%" PRIu64 ",\"us\":%" PRIu64
              ",\"kept\":%" PRIu64 ",\"lost\":%" PRIu32 ",\"unfinished\":%" PRIu32 ",\"frames\":%" PRIu32 ",\"seq\":%" PRIu32
              ",\"late_max\":%" PRIu32 ",\"slice_max\":%" PRIu32 ",\"fifo_max\":%" PRIu32 ",\"by_host\":%d,\"heap_ok\":%d,\"stack\":%u,\"dma_retries\":%u,"
+             "\"spi_blocks\":%u,\"spi_cut\":%u,\"spi_starved\":%u,"
              "\"kcycles\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]}\n",
              names[R->fail], R->detail, R->units, R->index, R->elapsed_us, R->kept, R->lost, R->unfinished, R->frames, R->seq,
-             R->late_max, R->slice_max, R->fifo_max, R->by_host, heap_ok, stack_left, R->dma_retries, R->cycles[0] / 1000, R->cycles[1] / 1000,
+             R->late_max, R->slice_max, R->fifo_max, R->by_host, heap_ok, stack_left, R->dma_retries, blocks, cut, starved, R->cycles[0] / 1000, R->cycles[1] / 1000,
              R->cycles[2] / 1000, R->cycles[3] / 1000, R->cycles[4] / 1000);
     reply(h);
     if (!heap_ok) {
@@ -849,8 +888,67 @@ out:
     reply(h);
 }
 
+/* SPITEST <KiB> <mode>: the SPI link without the radio. Mode 1: normal, 2: early data, 3: the chip reads itself back on
+ * three unwired pins, which checks everything but the wires and the clock. The data is a ring of 32-bit words, word k being
+ * k * 2654435761; its length is no multiple of a block's payload, so blocks also cross the ring's end. */
+static void spi_test(unsigned kib, unsigned mode) {
+    const uint32_t ring = 200 * 1024;
+    char h[200];
+    spi_link_t *l = heap_caps_aligned_calloc(32, 1, sizeof(*l), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+    uint8_t *back = mode == 3 ? heap_caps_malloc(SPI_LINK_BLOCK, MALLOC_CAP_SPIRAM) : NULL;
+    if (mode == 3 && !back) back = fifo + ring; /* the FIFO takes all of the PSRAM, and is idle now */
+    if (!l) {
+        reply("ERR rec_memory\n");
+        return;
+    }
+    for (uint32_t k = 0; k < ring / 4; k++) ((uint32_t *)fifo)[k] = k * 2654435761u;
+    esp_cache_msync(fifo, ring, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    spi_link_open(l, mode == 2, mode == 3);
+    snprintf(h, sizeof(h), "SPITEST {\"kib\":%u,\"mode\":%u,\"spi\":%u,\"ring\":%" PRIu32 "}\n", kib, mode, SPI_LINK_BLOCK, ring);
+    reply(h);
+    int64_t t0 = esp_timer_get_time(), last = t0, yield_at = t0;
+    uint32_t left = kib * 1024, at = 0, wrong = 0;
+    bool timeout = false;
+    while (left) {
+        const int64_t now = esp_timer_get_time();
+        const int state = spi_link_poll(l);
+        if (state == SPI_LINK_SENT) {
+            left -= l->bytes;
+            at = (at + l->bytes) % ring;
+            last = now;
+        }
+        if (!l->armed && left) {
+            const uint32_t n = left > SPI_LINK_PAYLOAD ? SPI_LINK_PAYLOAD : left;
+            spi_link_arm(l, fifo, ring, at, n);
+            if (mode == 3) {
+                spi_link_clock_self(back, SPI_LINK_BLOCK);
+                if (memcmp(back, &l->h, sizeof(l->h))) wrong++;
+                for (uint32_t k = 0; k < n; k++) wrong += back[sizeof(l->h) + k] != fifo[(at + k) % ring];
+            }
+        }
+        if (now - last > 3000000) {
+            timeout = true;
+            break;
+        }
+        if (now - yield_at > 100000) {
+            vTaskDelay(1);
+            yield_at = esp_timer_get_time();
+        }
+        if (usb_serial_jtag_ll_rxfifo_data_available()) break;
+    }
+    snprintf(h, sizeof(h), "SPITESTEND {\"us\":%lld,\"blocks\":%" PRIu32 ",\"cut\":%" PRIu32 ",\"starved\":%" PRIu32 ",\"wrong\":%" PRIu32 ",\"timeout\":%d}\n",
+             (long long)(esp_timer_get_time() - t0), l->seq, l->cut, l->starved, wrong, timeout);
+    spi_link_close(l);
+    if (mode == 3) {
+        if (back != fifo + ring) free(back);
+        else esp_cache_msync(back, SPI_LINK_BLOCK, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED); /* no late write-back into a recording */
+    }
+    free(l);
+    reply(h);
+}
+
 bool recorder_command(const char *line) {
-    unsigned ms, rate, tenths = 0, bits = 8, burst_us = 0;
+    unsigned ms, rate, tenths = 0, bits = 8, burst_us = 0, link = 0;
     char extra;
     if (!strcmp(line, "MEM?")) {
         char h[160];
@@ -865,13 +963,19 @@ bool recorder_command(const char *line) {
         else usb_test(ms, rate);
         return true;
     }
+    if (sscanf(line, "SPITEST %u %u %c", &ms, &rate, &extra) == 2 && ms && ms <= 1048576 && rate && rate <= 3) {
+        if (!fifo || !spi_link_available()) reply("ERR rec_no_spi\n");
+        else spi_test(ms, rate);
+        return true;
+    }
     if (strncmp(line, "REC ", 4)) return false;
-    int f = sscanf(line, "REC %u %u %u %u %u %c", &ms, &rate, &tenths, &bits, &burst_us, &extra);
-    if (f < 2 || f > 5 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 || burst_us > 1000000 || (burst_us && !tenths) ||
+    int f = sscanf(line, "REC %u %u %u %u %u %u %c", &ms, &rate, &tenths, &bits, &burst_us, &link, &extra);
+    if (f < 2 || f > 6 || link > 2 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 || burst_us > 1000000 || (burst_us && !tenths) ||
         (bits != 8 && (bits != 4 || rate < 3)) /* 4 bits take too long at 20 MS/s */) reply("ERR rec_args\n");
     else if (!fifo) reply("ERR rec_no_psram\n");
     else if (burst_serial_port() == BURST_SERIAL_UART) reply("ERR rec_transport\n");
-    else record(ms, rate, tenths / 10.0f, bits, burst_us);
+    else if (link && !spi_link_available()) reply("ERR rec_no_spi\n");
+    else record(ms, rate, tenths / 10.0f, bits, burst_us, link);
     return true;
 }
 
@@ -896,4 +1000,5 @@ void recorder_init(const recorder_hooks_t *hooks) {
         return;
     fifo = heap_caps_aligned_alloc(32, size, MALLOC_CAP_SPIRAM);
     if (fifo) fifo_size = size;
+    spi_link_init();
 }

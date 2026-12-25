@@ -9,7 +9,8 @@ It needs a C5 with PSRAM (tested with an 8 MB ESP32-C5HR8) and the native USB po
 
 | Command | Meaning |
 | --- | --- |
-| `REC <ms> <rate_code> [squelch] [bits] [burst]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 8 and 4 MS/s, which takes half the room (10 MS/s is accepted, but a long signal loses about a third there). `burst` (needs a squelch): keep only about the first so many microseconds of each burst, rounded up to blocks of 64 samples; what is cut counts neither as kept nor as lost. `CAPS` lists `REC4` when `bits` and `burst` are known. |
+| `REC <ms> <rate_code> [squelch] [bits] [burst] [link]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 8 and 4 MS/s, which takes half the room (10 MS/s is accepted, but a long signal loses about a third there). `burst` (needs a squelch): keep only about the first so many microseconds of each burst, rounded up to blocks of 64 samples; what is cut counts neither as kept nor as lost. `CAPS` lists `REC4` when `bits` and `burst` are known. `link`: 0 sends the frames over USB, 1 over SPI, 2 over SPI with data half a clock earlier. `CAPS` lists `SPI` when that is possible. |
+| `SPITEST <KiB> <mode>` | Known data over SPI, without the radio. Mode 1 and 2 as `link`. 3: the chip clocks itself on three unwired pins (GPIO0, 1, 23) and compares. Ends with `SPITESTEND {json}`; any byte from the host stops it. |
 | `USBTEST <KiB> <mode>` | Speed test. Mode 0: the normal reply path. 1: LL write call without flushes. 2: register writes. |
 | `MEM?` | Free internal RAM, PSRAM and FIFO size, as JSON |
 
@@ -17,7 +18,7 @@ Tuning, gain and bandwidth stay as set. Any byte from the host ends a recording 
 
 ## Reply
 
-1. `REC {json}` with `mhz`, `hz`, `ms`, `squelch_db`, `floor_dbfs`, `dc` (10-bit units), `bits`, `burst_us` and `fifo` (bytes).
+1. `REC {json}` with `mhz`, `hz`, `ms`, `squelch_db`, `floor_dbfs`, `dc` (10-bit units), `bits`, `burst_us`, `spi` (bytes a block, 0 over USB) and `fifo` (bytes).
 2. Binary frames.
 3. `RECEND {json}`.
 
@@ -42,6 +43,27 @@ The payload follows, one byte a sample: I in the low half, −Q in the high half
 3 s), `stall` (the receiver stood still) or `dma` (a transfer never ended). `samples` is the length of the run (the last 128 to 191 samples received are held back for the squelch and not counted), `kept` what passed the squelch, `lost` what passed but could not be stored, `unfinished` how many
 halves ran out of CPU time, `dma_retries` how many transfers were started again after 0.5 ms, `kcycles` where the
 processing time went, in thousands of cycles: idle, squelch, selection, packing with storing, USB.
+
+## SPI
+
+USB carries about 1 MB/s. With `link` 1 or 2 the frames go out over SPI instead, while the replies stay on USB. The chip is the slave (SPI2,
+mode 0): clock GPIO8, data out GPIO9, select GPIO10, ready GPIO24 (D8, D9, D10 and D5 on a Seeed XIAO). The pins are only driven during a
+recording or test. The DMA reads the PSRAM FIFO directly.
+
+Every change of level on the ready line means that one block waits. The host then clocks exactly 16,384 bytes with one select:
+
+| Offset | Bytes | Block field (little-endian) |
+| --- | --- | --- |
+| 0 | 4 | ASCII `SPB1` |
+| 4 | 4 | Block number, from 0 |
+| 8 | 4 | Payload bytes; the rest of the block is filler |
+| 12 | 4 | Exclusive or of the three words above and `0x5a5aa5a5` |
+| 16 | 16 | Spare |
+| 32 | up to 16,352 | Frames, as over USB; they run on from block to block |
+
+A block that isn't full goes out 20 ms after the last one. If the host stops early, the same bytes are offered again under the same
+number. `RECEND` comes over USB once every block has been fetched, with `spi_blocks`, `spi_cut` (stopped early) and `spi_starved` (the DMA
+fell behind the clock).
 
 ## How it works
 
