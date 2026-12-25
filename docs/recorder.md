@@ -38,9 +38,10 @@ With 4 bits the magic is `IQR4`, and bytes 32 to 63 hold the scale of each block
 The payload follows, one byte a sample: I in the low half, −Q in the high half. A code c from 0 to 15 in a block of scale k stands for
 (c − 7.5) · 2 · 2^(k/2) + `dc`, in 10-bit units; divide by 4 for the units of the 8-bit samples.
 
-`RECEND`: `status` is `ok`, `late` (a bank switch came too late), `start` or `end` (a sample is missing at a switch) or `host` (nobody read for
-3 s). `samples` is the length of the run (the last 128 to 191 samples received are held back for the squelch and not counted), `kept` what passed the squelch, `lost` what passed but could not be stored, `unfinished` how many
-halves ran out of CPU time.
+`RECEND`: `status` is `ok`, `late` (a bank switch came too late), `start` or `end` (a sample is missing at a switch) `host` (nobody read for
+3 s), `stall` (the receiver stood still) or `dma` (a transfer never ended). `samples` is the length of the run (the last 128 to 191 samples received are held back for the squelch and not counted), `kept` what passed the squelch, `lost` what passed but could not be stored, `unfinished` how many
+halves ran out of CPU time, `dma_retries` how many transfers were started again after 0.5 ms, `kcycles` where the
+processing time went, in thousands of cycles: idle, squelch, selection, packing with storing, USB.
 
 ## How it works
 
@@ -51,7 +52,8 @@ halves ran out of CPU time.
 - A half is cut into blocks of 64 samples. Blocks over the squelch are kept, with two on either side. The floor is the 25th percentile
   of the block powers in a snapshot taken just before the run.
 - Kept blocks are packed to 8 bits in place and go to a FIFO in PSRAM by DMA. If it is full, frames are dropped and counted.
-- With 4 bits, each block's step size follows its largest value, in steps of 3 dB, so a weak burst on its own keeps most of its
+- With 4 bits, each block's step size follows its largest value, in steps of 3 dB at 4 MS/s and
+  6 dB at the faster rates, so a weak burst on its own keeps most of its
   detail. The rounding noise is about 20 dB below a block's strongest signal (15 dB for the weakest ones), against 20 to 48 dB with 8 bits:
   something weak beside something strong suffers most.
 - Interrupts are off during a run, and the heap in the lent SRAM block is out of reach. Everything needed lives below `0x40820000`: in the
