@@ -31,6 +31,7 @@
 #include "wifi_sniff.h"
 #if CONFIG_IDF_TARGET_ESP32C5
 #include "zb_sniff.h"
+#include "recorder.h"
 #endif
 #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
 #include "ring_capture.h"
@@ -226,6 +227,15 @@ static bool capture(unsigned n, unsigned divider, unsigned format) {
     return burst_send_capture(n, format, elapsed);
 }
 
+#if CONFIG_IDF_TARGET_ESP32C5
+static unsigned rec_frequency(void) { return frequency_mhz; }
+static void rec_prepare(unsigned saved[2]) {
+    prepare_rx();
+    rx_analog_apply(saved);
+}
+static const recorder_hooks_t recorder_hooks = {rec_frequency, rec_prepare, rx_analog_restore, spectrum_acquire};
+#endif
+
 #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
 static bool ring_test(const char *line) {
     unsigned ms, rate, stride = 1, upf = 1, det = 0, n = 256, stats = 0;
@@ -314,6 +324,9 @@ void app_main(void) {
     (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
     ESP_ERROR_CHECK(usb_serial_jtag_driver_uninstall());
     burst_serial_init();
+#if CONFIG_IDF_TARGET_ESP32C5
+    recorder_init(&recorder_hooks);
+#endif
     burst_serial_serve(handle_command);
 }
 
@@ -387,6 +400,7 @@ static void handle_command(char *line) {
     if (wifi_survey_command(line, sniff_restore_sdr)) return;
 #if CONFIG_IDF_TARGET_ESP32C5
     if (zb_survey_command(line, sniff_restore_sdr)) return;
+    if (recorder_command(line)) return;
 #endif
     if (burst_gpio_command(line)) return;
 #ifdef RING_PROBE
@@ -418,6 +432,11 @@ static void handle_command(char *line) {
 #if CONFIG_IDF_TARGET_ESP32C5
             " ZSURVEY"
 #endif
+        );
+#if CONFIG_IDF_TARGET_ESP32C5
+        if (recorder_available()) reply(" REC");
+#endif
+        reply(""
 #if CONFIG_ESP_SDR_UART_ENABLED
             " DUALSERIAL"
 #endif
