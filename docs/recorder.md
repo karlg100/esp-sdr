@@ -1,0 +1,68 @@
+# `REC`: gap-free recording (ESP32-C5)
+
+`CAP16` fills 16,380 samples of SRAM, stops, and then spends about 45 ms on USB, so it hears 2 to 8 % of the time. `REC` never
+stops the receiver. It drops the silence on the chip, keeps what is left in PSRAM and sends it over native USB meanwhile.
+
+It needs a C5 with PSRAM (tested with an 8 MB ESP32-C5HR8) and the native USB port. `CAPS` lists `REC` when it is available.
+
+## Commands
+
+| Command | Meaning |
+| --- | --- |
+| `REC <ms> <rate_code> [squelch]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. |
+| `USBTEST <KiB> <mode>` | Speed test. Mode 0: the normal reply path. 1: LL write call without flushes. 2: register writes. |
+| `MEM?` | Free internal RAM, PSRAM and FIFO size, as JSON |
+
+Tuning, gain and bandwidth stay as set. Any byte from the host ends a recording early.
+
+## Reply
+
+1. `REC {json}` with `mhz`, `hz`, `ms`, `squelch_db`, `floor_dbfs`, `dc` and `fifo` (bytes).
+2. Binary frames.
+3. `RECEND {json}`.
+
+| Offset | Bytes | Frame field (little-endian) |
+| --- | --- | --- |
+| 0 | 4 | ASCII `IQR1` |
+| 4 | 4 | Frame sequence; frames dropped because the FIFO was full count too |
+| 8 | 8 | Index of the first sample since the start of the run |
+| 16 | 2 | Samples in the frame |
+| 18 | 1 | Gain index of the first sample |
+| 19 | 1 | Bit 0: samples before this frame were lost, not merely quiet |
+| 20 | 4 | Sum of the payload's 32-bit words |
+| 24 | 4 | Samples lost so far |
+| 28 | 4 | Spare |
+| 32 | 2N | int8 I, −Q pairs, as `CAP16` sends them |
+
+`RECEND`: `status` is `ok`, `late` (a bank switch came too late), `start` or `end` (a sample is missing at a switch) or `host` (nobody read for
+3 s). `samples` is the length of the run (the last 128 to 191 samples received are held back for the squelch and not counted), `kept` what passed the squelch, `lost` what passed but could not be stored, `unfinished` how many
+halves ran out of CPU time.
+
+## How it works
+
+- The dump engine writes a circular buffer of 16,384 samples. The memory behind it is swapped between two SRAM banks every 8192 samples,
+  so one half is processed while the other fills.
+- Marker words around every switch locate the exact last and first sample of each half. Each half has to start where the one before
+  ended; otherwise the run stops with an error. So `ok` means that the sample numbering has no hidden gaps.
+- A half is cut into blocks of 64 samples. Blocks over the squelch are kept, with two on either side. The floor is the 25th percentile
+  of the block powers in a snapshot taken just before the run.
+- Kept blocks are packed to 8 bits in place and go to a FIFO in PSRAM by DMA. If it is full, frames are dropped and counted.
+- Interrupts are off during a run, and the heap in the lent SRAM block is out of reach. Everything needed lives below `0x40820000`: in the
+  scratch memory of `SPEC`, and in IRAM.
+
+## Measured
+
+On a Seeed XIAO ESP32-C5 at 5731 MHz, 25 December 2026 (build `66d94c9`):
+
+| Run | Result |
+| --- | --- |
+| 4, 8, 10 MS/s, no squelch, 0.1 s | no sample lost |
+| 8 MS/s, no squelch, 0.5 s | no sample lost, FIFO 92 % full |
+| 8 MS/s, 6 dB, 5 s of a TDMA audio link | 40.0 million samples, 2.48 million kept, none lost |
+| 20 MS/s, 8 dB, 3 s | 60.0 million samples, 2.86 million kept, 1,984 lost |
+| USB: normal replies / LL call / register writes | 1.02 / 0.76 / 1.01 MB/s |
+
+Free internal RAM falls by 16 KB with the first `SURVEY` (its tables stay allocated) and then stays put over further surveys and recordings.
+
+40 MS/s was tried and left out: a half lasts 205 µs, the squelch alone takes a good part of it, and PSRAM takes only about 33 MB/s
+(16 million samples a second). Runs kept nothing or ended with `late`.
