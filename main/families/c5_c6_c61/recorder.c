@@ -101,6 +101,7 @@ typedef struct {
 
 typedef struct {
     unsigned rate, hz, bits;
+    unsigned burst; /* blocks to keep of each burst, 0 = all */
     uint64_t want; /* samples, 0 = until the host sends a byte */
     uint32_t threshold; /* for block_power(), 0 = keep everything */
     int dc_i, dc_q;
@@ -128,7 +129,7 @@ typedef struct {
     uint32_t *p;
     uint8_t *packed;
     uint64_t p_index;
-    unsigned state, blks, decide, at, stash_n, hang, lost_pending;
+    unsigned state, blks, decide, at, stash_n, hang, lost_pending, run, quiet;
     bool staged; /* a packed frame waits for the DMA */
     unsigned f_first, f_blks, f_done, f_gain, head_i;
     uint32_t f_sum, seq;
@@ -412,6 +413,14 @@ static void work(void) {
                 near = true;
                 R->hang--;
             }
+            if (R->cfg.burst) { /* a burst ends with PAD quiet blocks */
+                if (R->hot[j] & 1) {
+                    R->run++;
+                    R->quiet = 0;
+                } else if (++R->quiet >= PAD)
+                    R->run = 0;
+                if (R->run > R->cfg.burst) near = false;
+            }
             if (near) R->hot[j] |= 2;
         }
         R->at = 0;
@@ -674,9 +683,10 @@ static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
 
 static const unsigned rates[] = {80000000, 40000000, 20000000, 10000000, 8000000, 4000000};
 
-static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits) {
+static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, unsigned burst_us) {
     static const char *const names[] = {"ok", "late", "start", "end", "host"};
     rec_config_t c = {.rate = rate, .hz = rates[rate], .bits = bits, .want = (uint64_t)ms * (rates[rate] / 1000)};
+    if (burst_us) c.burst = (burst_us * (rates[rate] / 1000000) + BLK - 1) / BLK;
     float floor_dbfs;
     if (!measure(&c, squelch_db, &floor_dbfs)) return;
     spectrum_scratch_t s = spectrum_scratch();
@@ -691,8 +701,8 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits) 
     unsigned saved[2];
     hook->prepare(saved);
     char h[320];
-    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"fifo\":%" PRIu32 "}\n",
-             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, bits, fifo_size);
+    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"burst_us\":%u,\"fifo\":%" PRIu32 "}\n",
+             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, bits, burst_us, fifo_size);
     reply(h);
     for (int64_t t0 = esp_timer_get_time(); !usb_serial_jtag_ll_txfifo_writable();)
         if (esp_timer_get_time() - t0 > 1000000) { /* the host is gone: nobody to record for */
@@ -761,7 +771,7 @@ out:
 }
 
 bool recorder_command(const char *line) {
-    unsigned ms, rate, tenths = 0, bits = 8;
+    unsigned ms, rate, tenths = 0, bits = 8, burst_us = 0;
     char extra;
     if (!strcmp(line, "MEM?")) {
         char h[160];
@@ -777,12 +787,12 @@ bool recorder_command(const char *line) {
         return true;
     }
     if (strncmp(line, "REC ", 4)) return false;
-    int f = sscanf(line, "REC %u %u %u %u %c", &ms, &rate, &tenths, &bits, &extra);
-    if (f < 2 || f > 4 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 ||
+    int f = sscanf(line, "REC %u %u %u %u %u %c", &ms, &rate, &tenths, &bits, &burst_us, &extra);
+    if (f < 2 || f > 5 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 || burst_us > 1000000 || (burst_us && !tenths) ||
         (bits != 8 && (bits != 4 || rate < 3)) /* 4 bits take too long at 20 MS/s */) reply("ERR rec_args\n");
     else if (!fifo) reply("ERR rec_no_psram\n");
     else if (burst_serial_port() == BURST_SERIAL_UART) reply("ERR rec_transport\n");
-    else record(ms, rate, tenths / 10.0f, bits);
+    else record(ms, rate, tenths / 10.0f, bits, burst_us);
     return true;
 }
 

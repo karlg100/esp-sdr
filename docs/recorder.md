@@ -9,7 +9,7 @@ It needs a C5 with PSRAM (tested with an 8 MB ESP32-C5HR8) and the native USB po
 
 | Command | Meaning |
 | --- | --- |
-| `REC <ms> <rate_code> [squelch] [bits]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 10, 8 and 4 MS/s, which takes half the room. `CAPS` lists `REC4` when it is known. |
+| `REC <ms> <rate_code> [squelch] [bits] [burst]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 10, 8 and 4 MS/s, which takes half the room. `burst` (needs a squelch): keep only about the first so many microseconds of each burst, rounded up to blocks of 64 samples; what is cut counts neither as kept nor as lost. `CAPS` lists `REC4` when `bits` and `burst` are known. |
 | `USBTEST <KiB> <mode>` | Speed test. Mode 0: the normal reply path. 1: LL write call without flushes. 2: register writes. |
 | `MEM?` | Free internal RAM, PSRAM and FIFO size, as JSON |
 
@@ -17,7 +17,7 @@ Tuning, gain and bandwidth stay as set. Any byte from the host ends a recording 
 
 ## Reply
 
-1. `REC {json}` with `mhz`, `hz`, `ms`, `squelch_db`, `floor_dbfs`, `dc` (10-bit units), `bits` and `fifo` (bytes).
+1. `REC {json}` with `mhz`, `hz`, `ms`, `squelch_db`, `floor_dbfs`, `dc` (10-bit units), `bits`, `burst_us` and `fifo` (bytes).
 2. Binary frames.
 3. `RECEND {json}`.
 
