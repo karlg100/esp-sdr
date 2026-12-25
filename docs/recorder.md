@@ -9,7 +9,7 @@ It needs a C5 with PSRAM (tested with an 8 MB ESP32-C5HR8) and the native USB po
 
 | Command | Meaning |
 | --- | --- |
-| `REC <ms> <rate_code> [squelch]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 1 to 5: 40, 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. |
+| `REC <ms> <rate_code> [squelch]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. |
 | `USBTEST <KiB> <mode>` | Speed test. Mode 0: the normal reply path. 1: LL write call without flushes. 2: register writes. |
 | `MEM?` | Free internal RAM, PSRAM and FIFO size, as JSON |
 
@@ -52,17 +52,17 @@ halves ran out of CPU time.
 
 ## Measured
 
-On a Seeed XIAO ESP32-C5 at 5731 MHz, 25 December 2026, with the first build:
+On a Seeed XIAO ESP32-C5 at 5731 MHz, 25 December 2026 (build `66d94c9`):
 
 | Run | Result |
 | --- | --- |
 | 4, 8, 10 MS/s, no squelch, 0.1 s | no sample lost |
-| 8 MS/s, no squelch, 0.5 s | no sample lost, FIFO 93 % full |
-| 8 MS/s, 6 dB, 5 s of a TDMA audio link | 40.0 million samples, 2.35 million kept, none lost |
-| 20 MS/s, 8 dB, 3 s | 4.3 % lost: too little CPU time in busy halves |
-| 40 MS/s, 8 dB, 2 s | nothing kept: a 2048-sample frame never reached PSRAM in time |
-| USB, mode 0 / 1 / 2 | 0.785 / 0.762 / 1.008 MB/s |
+| 8 MS/s, no squelch, 0.5 s | no sample lost, FIFO 92 % full |
+| 8 MS/s, 6 dB, 5 s of a TDMA audio link | 40.0 million samples, 2.48 million kept, none lost |
+| 20 MS/s, 8 dB, 3 s | 60.0 million samples, 2.86 million kept, 1,984 lost |
+| USB: normal replies / LL call / register writes | 1.02 / 0.76 / 1.01 MB/s |
 
-The second build therefore uses shorter frames and a lighter squelch at 20 and 40 MS/s, and register writes for USB.
+Free internal RAM falls by 16 KB with the first `SURVEY` (its tables stay allocated) and then stays put over further surveys and recordings.
 
-PSRAM takes about 33 MB/s, 16 million samples a second, so 40 MS/s can only ever keep short bursts.
+40 MS/s was tried and left out: a half lasts 205 µs, the squelch alone takes a good part of it, and PSRAM takes only about 33 MB/s
+(16 million samples a second). Runs kept nothing or ended with `late`.

@@ -62,9 +62,9 @@ SOC_RESERVE_MEMORY_REGION(BANK_B, BANK_B + BANK_B_WORDS * 4u, c5_rec_bank);
 #define BLK        64u /* samples per squelch block */
 #define PAD        2u  /* blocks kept before and after a hot one */
 /* Longest frame in blocks, by rate code. A frame has to reach PSRAM before its bank leaves, so the fast rates need short ones. */
-static const uint8_t frame_blks[] = {4, 4, 16, 32, 32, 32};
-/* Every how manyth sample the squelch looks at: 8 where there is no time for 4. */
-static const uint8_t power_step[] = {8, 8, 8, 4, 4, 4};
+static const uint8_t frame_blks[] = {0, 0, 16, 32, 32, 32};
+/* Every how manyth sample the squelch looks at: 8 at 20 MS/s, where there is no time for 4. */
+static const uint8_t power_step[] = {0, 0, 8, 4, 4, 4};
 #define MAX_BLKS   ((HALF + LATE_LIMIT + 64u + (PAD + 1u) * BLK) / BLK + 1u)
 #define DMA_CYCLES_PER_BYTE 9 /* to PSRAM at 80 MHz quad: about 35 MB/s, with margin */
 #define STASH      ((PAD + 1u) * BLK)
@@ -702,7 +702,7 @@ bool recorder_command(const char *line) {
     }
     if (strncmp(line, "REC ", 4)) return false;
     int f = sscanf(line, "REC %u %u %u %c", &ms, &rate, &tenths, &extra);
-    if (f < 2 || f > 3 || rate < 1 || rate > 5 || ms > 3600000 || tenths > 400) reply("ERR rec_args\n");
+    if (f < 2 || f > 3 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400) reply("ERR rec_args\n");
     else if (!fifo) reply("ERR rec_no_psram\n");
     else if (burst_serial_port() == BURST_SERIAL_UART) reply("ERR rec_transport\n");
     else record(ms, rate, tenths / 10.0f);
