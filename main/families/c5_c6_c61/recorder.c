@@ -272,6 +272,9 @@ static void spi_poll(void) {
             R->sent += l->bytes;
             R->progress = esp_timer_get_time();
             R->flush_at = R->progress + FLUSH_US;
+        } else { /* cut: the same block again, even if more has come in since */
+            spi_link_arm(l, fifo, fifo_size, R->fifo_tail, l->bytes);
+            return;
         }
     }
     if (!R->fifo_used) return;
@@ -964,7 +967,7 @@ bool recorder_command(const char *line) {
         return true;
     }
     if (sscanf(line, "SPITEST %u %u %c", &ms, &rate, &extra) == 2 && ms && ms <= 1048576 && rate && rate <= 3) {
-        if (!fifo || !spi_link_available()) reply("ERR rec_no_spi\n");
+        if (fifo_size < 256 * 1024 || !spi_link_available()) reply("ERR rec_no_spi\n"); /* room for the test data */
         else spi_test(ms, rate);
         return true;
     }
