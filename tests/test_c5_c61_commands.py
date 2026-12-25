@@ -82,7 +82,7 @@ int main(void) {
  command("INFO");assert(!strcmp(response,BURST_ID " 6 burst 16380\n"));
  command("CAPS");assert(strstr(response,"SERIALLEASE"));assert(strstr(response,"IQ8"));assert(strstr(response,"TUNEEXT"));
 #if CONFIG_IDF_TARGET_ESP32C5
- assert(strstr(response," REC DUALSERIAL\n"));
+ assert(strstr(response," REC REC4 DUALSERIAL\n"));
 #endif
  command("RANGE?");assert(!strcmp(response,"RANGE 100 6000 1\n"));
  for(unsigned f=100;f<=6000;f++){char cmd[32];snprintf(cmd,sizeof(cmd),"FREQ %u",f);command(cmd);assert(!strcmp(response,"OK\n") && frequency_mhz==f);}

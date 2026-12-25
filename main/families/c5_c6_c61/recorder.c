@@ -18,7 +18,8 @@
  *
  * Each finished half is cut into 64-sample blocks. With a squelch level, only blocks above it (and two either side) are
  * kept; without one, everything is. Kept blocks are packed to 8-bit I/Q in place and moved by DMA into a FIFO in PSRAM,
- * which USB drains at its own pace meanwhile. When the FIFO is full, frames are dropped and counted, never blocked on. */
+ * which USB drains at its own pace meanwhile. With 4 bits a sample, every block gets its own step size, taken from its largest
+ * value, so a weak burst on its own keeps its detail and only what is weak beside something strong gets coarser. When the FIFO is full, frames are dropped and counted, never blocked on. */
 #include "recorder.h"
 #include <inttypes.h>
 #include <math.h>
@@ -66,6 +67,9 @@ static const uint8_t frame_blks[] = {0, 0, 16, 32, 32, 32};
 /* Every how manyth sample the squelch looks at: 8 at 20 MS/s, where there is no time for 4. */
 static const uint8_t power_step[] = {0, 0, 8, 4, 4, 4};
 #define MAX_BLKS   ((HALF + LATE_LIMIT + 64u + (PAD + 1u) * BLK) / BLK + 1u)
+#define SCALES     12u  /* step sizes for 4-bit samples: 2 * sqrt(2)^k, in units of the 10-bit samples */
+#define DC_MAX     127  /* largest DC offset the 4-bit tables can take off */
+#define LEVELS     (2u * (512u + DC_MAX + 1u))
 #define DMA_CYCLES_PER_BYTE 9 /* to PSRAM at 80 MHz quad: about 35 MB/s, with margin */
 #define STASH      ((PAD + 1u) * BLK)
 
@@ -78,10 +82,10 @@ static const uint8_t power_step[] = {0, 0, 8, 4, 4, 4};
 #define CTRL_RING   (BIT(17) | RING)
 
 typedef struct __attribute__((packed, aligned(4))) {
-    char magic[4];    /* "IQR1" */
+    char magic[4];    /* "IQR1"; "IQR4": 4-bit samples, and a frame_t's scales come before the payload */
     uint32_t seq;     /* frames, including dropped ones */
     uint64_t index;   /* sample number since the start of the run */
-    uint16_t samples; /* I, -Q byte pairs that follow */
+    uint16_t samples; /* I, -Q pairs that follow */
     uint8_t gain;     /* gain index of the first sample */
     uint8_t flags;    /* bit 0: samples before this frame were lost (not merely below the squelch) */
     uint32_t sum;     /* sum of the payload's little-endian 32-bit words */
@@ -91,7 +95,12 @@ typedef struct __attribute__((packed, aligned(4))) {
 _Static_assert(sizeof(rec_header_t) == 32, "REC header layout");
 
 typedef struct {
-    unsigned rate, hz;
+    rec_header_t h;
+    uint8_t scale[32]; /* one a block, 4-bit samples only */
+} frame_t;
+
+typedef struct {
+    unsigned rate, hz, bits;
     uint64_t want; /* samples, 0 = until the host sends a byte */
     uint32_t threshold; /* for block_power(), 0 = keep everything */
     int dc_i, dc_q;
@@ -107,9 +116,9 @@ typedef struct {
     StaticTask_t tcb;
     uint32_t stash[STASH];
     uint8_t tx[2][512] __attribute__((aligned(32)));
-    rec_header_t head[2] __attribute__((aligned(32)));
+    frame_t head[2] __attribute__((aligned(32)));
     dma_descriptor_t out[3], in[4];
-    uint8_t hot[MAX_BLKS + PAD + 2];
+    uint8_t hot[MAX_BLKS + PAD + 2]; /* bit 0: over the squelch, bit 1: keep, from bit 2: scale */
     rec_config_t cfg;
     /* result */
     uint32_t fail, detail, units, late_max, frames, slice_max, lost, fifo_max, unfinished;
@@ -136,6 +145,8 @@ static const recorder_hooks_t *hook;
 static rec_t *R;
 static uint8_t *fifo;
 static uint32_t fifo_size;
+static uint8_t *nibble;   /* [SCALES][LEVELS]: a sample less its DC offset -> 4-bit code; in PSRAM, read through the cache */
+static uint8_t *scale_of; /* [LEVELS / 2]: a block's largest value -> scale */
 static gdma_channel_handle_t dma_tx, dma_rx;
 static int dma_ch;
 static SemaphoreHandle_t finished;
@@ -248,6 +259,50 @@ IRAM_ATTR __attribute__((noinline)) static uint32_t block_pack(const uint32_t *p
     return sum;
 }
 
+/* As block_power(), and the largest value looked at. */
+IRAM_ATTR __attribute__((noinline)) static uint32_t block_level(const uint32_t *p, unsigned step, int dc_i, int dc_q, uint32_t *peak) {
+    uint32_t sum = 0, top = 0;
+    for (const uint32_t *end = p + BLK; p < end; p += step) {
+        uint32_t w = *p;
+        int32_t i = ((int32_t)(w << 22) >> 22) - dc_i, q = ((int32_t)(w << 12) >> 22) - dc_q;
+        sum += (uint32_t)(i * i) + (uint32_t)(q * q);
+        uint32_t a = i < 0 ? -i : i, b = q < 0 ? -q : q;
+        if (a > top) top = a;
+        if (b > top) top = b;
+    }
+    *peak = top;
+    return sum;
+}
+
+/* 4-bit I (low half of the byte) and -Q, by table. In place. ti, tq: the scale's table, at the DC offset. */
+IRAM_ATTR __attribute__((noinline)) static uint32_t block_pack4(const uint32_t *p, uint32_t *out, const uint8_t *ti, const uint8_t *tq) {
+#define CODE(w) ((uint32_t)ti[(int32_t)((w) << 22) >> 22] | (uint32_t)tq[(int32_t)((w) << 12) >> 22] << 4)
+    uint32_t sum = 0;
+    for (const uint32_t *end = p + BLK; p < end; p += 4) {
+        uint32_t a = p[0], b = p[1], c = p[2], d = p[3];
+        uint32_t x = CODE(a) | CODE(b) << 8 | CODE(c) << 16 | CODE(d) << 24;
+        *out++ = x;
+        sum += x;
+    }
+    return sum;
+#undef CODE
+}
+
+/* Codes 0 to 15 stand for -7.5 to 7.5 steps. The squelch looks at every fourth sample only, so leave 15 % above its peak. */
+static void make_tables(void) {
+    for (unsigned k = 0; k < SCALES; k++) {
+        const float step = 2 * powf(2, k / 2.0f);
+        for (unsigned j = 0; j < LEVELS; j++) {
+            int code = (int)floorf(((int)j - (int)(LEVELS / 2)) / step) + 8;
+            nibble[k * LEVELS + j] = code < 0 ? 0 : code > 15 ? 15 : code;
+        }
+    }
+    for (unsigned j = 0, k = 0; j < LEVELS / 2; j++) {
+        while (k < SCALES - 1 && 8 * 2 * powf(2, k / 2.0f) < j * 1.15f) k++;
+        scale_of[j] = k;
+    }
+}
+
 static void lose(uint32_t samples) {
     R->lost += samples;
     R->lost_pending = 1;
@@ -284,7 +339,9 @@ static void give_up(void) {
 }
 
 static void store_frame(void) {
-    const unsigned samples = R->f_blks * BLK, bytes = samples * 2, total = bytes + sizeof(rec_header_t);
+    const bool four = R->cfg.bits == 4;
+    const unsigned samples = R->f_blks * BLK, bytes = four ? samples : samples * 2;
+    const unsigned head = four ? sizeof(frame_t) : sizeof(rec_header_t), total = bytes + head;
     if (R->cycles_left < (int32_t)(total * DMA_CYCLES_PER_BYTE + 2000)) { /* the bank would leave mid-transfer */
         give_up();
         return;
@@ -293,8 +350,14 @@ static void store_frame(void) {
         lose(samples);
         R->seq++;
     } else {
-        rec_header_t *h = &R->head[R->head_i ^= 1];
-        *h = (rec_header_t){.magic = {'I', 'Q', 'R', '1'},
+        frame_t *f = &R->head[R->head_i ^= 1];
+        if (four) {
+            const uint32_t *w = (const uint32_t *)f->scale;
+            for (unsigned j = 0; j < sizeof(f->scale); j++) f->scale[j] = j < R->f_blks ? R->hot[R->f_first + j] >> 2 : 0;
+            __asm__ volatile("" ::: "memory");
+            for (unsigned j = 0; j < sizeof(f->scale) / 4; j++) R->f_sum += w[j];
+        }
+        f->h = (rec_header_t){.magic = {'I', 'Q', 'R', four ? '4' : '1'},
                             .seq = R->seq++,
                             .index = R->p_index + R->f_first * BLK,
                             .samples = samples,
@@ -303,8 +366,8 @@ static void store_frame(void) {
                             .sum = R->f_sum,
                             .lost = R->lost};
         R->lost_pending = 0;
-        uint8_t *src = R->packed + R->f_first * BLK * 2;
-        dma_link(&R->out[0], h, sizeof(*h), false);
+        uint8_t *src = R->packed + R->f_first * (four ? BLK : BLK * 2);
+        dma_link(&R->out[0], f, head, false);
         if (bytes > 4064) {
             dma_link(&R->out[1], src, 4064, false);
             dma_link(&R->out[2], src + 4064, bytes - 4064, true);
@@ -327,7 +390,12 @@ static void work(void) {
     switch (R->state) {
     case ST_POWER: {
         unsigned end = R->at + 4 < R->blks ? R->at + 4 : R->blks;
-        for (; R->at < end; R->at++)
+        if (R->cfg.bits == 4) {
+            for (; R->at < end; R->at++) {
+                uint32_t peak, power = block_level(R->p + R->at * BLK, power_step[R->cfg.rate], R->cfg.dc_i, R->cfg.dc_q, &peak);
+                R->hot[R->at] = (!R->cfg.threshold || power > R->cfg.threshold) | scale_of[peak] << 2;
+            }
+        } else for (; R->at < end; R->at++)
             R->hot[R->at] = !R->cfg.threshold ||
                             block_power(R->p + R->at * BLK, power_step[R->cfg.rate], R->cfg.dc_i, R->cfg.dc_q) > R->cfg.threshold;
         if (R->at == R->blks) R->state = ST_SELECT;
@@ -358,7 +426,11 @@ static void work(void) {
         }
         for (unsigned k = 0; k < 4 && R->f_done < R->f_blks; k++, R->f_done++) {
             unsigned b = R->f_first + R->f_done;
-            R->f_sum += block_pack(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK * 2));
+            if (R->cfg.bits == 4) {
+                const uint8_t *t = nibble + (R->hot[b] >> 2) * LEVELS + LEVELS / 2;
+                R->f_sum += block_pack4(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK), t - R->cfg.dc_i, t - R->cfg.dc_q);
+            } else
+                R->f_sum += block_pack(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK * 2));
         }
         if (R->f_done == R->f_blks) R->staged = true;
         break;
@@ -586,6 +658,10 @@ static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
     }
     c->dc_i = (int)lrintf((float)si / n);
     c->dc_q = (int)lrintf((float)sq / n);
+    if (c->bits == 4) { /* what the tables reach; the host adds the same back */
+        c->dc_i = c->dc_i > DC_MAX ? DC_MAX : c->dc_i < -DC_MAX ? -DC_MAX : c->dc_i;
+        c->dc_q = c->dc_q > DC_MAX ? DC_MAX : c->dc_q < -DC_MAX ? -DC_MAX : c->dc_q;
+    }
     uint32_t *power = (uint32_t *)d; /* in place: block j's result lands in words already read */
     for (unsigned j = 0; j < blocks; j++) power[j] = block_power(d + j * BLK, step, c->dc_i, c->dc_q);
     qsort(power, blocks, sizeof(*power), by_value);
@@ -598,9 +674,9 @@ static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
 
 static const unsigned rates[] = {80000000, 40000000, 20000000, 10000000, 8000000, 4000000};
 
-static void record(unsigned ms, unsigned rate, float squelch_db) {
+static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits) {
     static const char *const names[] = {"ok", "late", "start", "end", "host"};
-    rec_config_t c = {.rate = rate, .hz = rates[rate], .want = (uint64_t)ms * (rates[rate] / 1000)};
+    rec_config_t c = {.rate = rate, .hz = rates[rate], .bits = bits, .want = (uint64_t)ms * (rates[rate] / 1000)};
     float floor_dbfs;
     if (!measure(&c, squelch_db, &floor_dbfs)) return;
     spectrum_scratch_t s = spectrum_scratch();
@@ -615,8 +691,8 @@ static void record(unsigned ms, unsigned rate, float squelch_db) {
     unsigned saved[2];
     hook->prepare(saved);
     char h[320];
-    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"fifo\":%" PRIu32 "}\n",
-             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, fifo_size);
+    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"fifo\":%" PRIu32 "}\n",
+             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, bits, fifo_size);
     reply(h);
     for (int64_t t0 = esp_timer_get_time(); !usb_serial_jtag_ll_txfifo_writable();)
         if (esp_timer_get_time() - t0 > 1000000) { /* the host is gone: nobody to record for */
@@ -685,7 +761,7 @@ out:
 }
 
 bool recorder_command(const char *line) {
-    unsigned ms, rate, tenths = 0;
+    unsigned ms, rate, tenths = 0, bits = 8;
     char extra;
     if (!strcmp(line, "MEM?")) {
         char h[160];
@@ -701,16 +777,22 @@ bool recorder_command(const char *line) {
         return true;
     }
     if (strncmp(line, "REC ", 4)) return false;
-    int f = sscanf(line, "REC %u %u %u %c", &ms, &rate, &tenths, &extra);
-    if (f < 2 || f > 3 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400) reply("ERR rec_args\n");
+    int f = sscanf(line, "REC %u %u %u %u %c", &ms, &rate, &tenths, &bits, &extra);
+    if (f < 2 || f > 4 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 ||
+        (bits != 8 && (bits != 4 || rate < 3)) /* 4 bits take too long at 20 MS/s */) reply("ERR rec_args\n");
     else if (!fifo) reply("ERR rec_no_psram\n");
     else if (burst_serial_port() == BURST_SERIAL_UART) reply("ERR rec_transport\n");
-    else record(ms, rate, tenths / 10.0f);
+    else record(ms, rate, tenths / 10.0f, bits);
     return true;
 }
 
 void recorder_init(const recorder_hooks_t *hooks) {
     hook = hooks;
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) < 131072) return;
+    nibble = heap_caps_malloc(SCALES * LEVELS + LEVELS / 2, MALLOC_CAP_SPIRAM);
+    if (!nibble) return;
+    scale_of = nibble + SCALES * LEVELS;
+    make_tables();
     size_t size = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
     if (size < 65536) return;
     size = (size - 256) & ~31u;

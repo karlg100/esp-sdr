@@ -9,7 +9,7 @@ It needs a C5 with PSRAM (tested with an 8 MB ESP32-C5HR8) and the native USB po
 
 | Command | Meaning |
 | --- | --- |
-| `REC <ms> <rate_code> [squelch]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. |
+| `REC <ms> <rate_code> [squelch] [bits]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 10, 8 and 4 MS/s, which takes half the room. `CAPS` lists `REC4` when it is known. |
 | `USBTEST <KiB> <mode>` | Speed test. Mode 0: the normal reply path. 1: LL write call without flushes. 2: register writes. |
 | `MEM?` | Free internal RAM, PSRAM and FIFO size, as JSON |
 
@@ -17,7 +17,7 @@ Tuning, gain and bandwidth stay as set. Any byte from the host ends a recording 
 
 ## Reply
 
-1. `REC {json}` with `mhz`, `hz`, `ms`, `squelch_db`, `floor_dbfs`, `dc` and `fifo` (bytes).
+1. `REC {json}` with `mhz`, `hz`, `ms`, `squelch_db`, `floor_dbfs`, `dc` (10-bit units), `bits` and `fifo` (bytes).
 2. Binary frames.
 3. `RECEND {json}`.
 
@@ -34,6 +34,10 @@ Tuning, gain and bandwidth stay as set. Any byte from the host ends a recording 
 | 28 | 4 | Spare |
 | 32 | 2N | int8 I, −Q pairs, as `CAP16` sends them |
 
+With 4 bits the magic is `IQR4`, and bytes 32 to 63 hold the scale of each block of 64 samples (unused ones are 0), included in the sum.
+The payload follows, one byte a sample: I in the low half, −Q in the high half. A code c from 0 to 15 in a block of scale k stands for
+(c − 7.5) · 2 · 2^(k/2) + `dc`, in 10-bit units; divide by 4 for the units of the 8-bit samples.
+
 `RECEND`: `status` is `ok`, `late` (a bank switch came too late), `start` or `end` (a sample is missing at a switch) or `host` (nobody read for
 3 s). `samples` is the length of the run (the last 128 to 191 samples received are held back for the squelch and not counted), `kept` what passed the squelch, `lost` what passed but could not be stored, `unfinished` how many
 halves ran out of CPU time.
@@ -47,6 +51,9 @@ halves ran out of CPU time.
 - A half is cut into blocks of 64 samples. Blocks over the squelch are kept, with two on either side. The floor is the 25th percentile
   of the block powers in a snapshot taken just before the run.
 - Kept blocks are packed to 8 bits in place and go to a FIFO in PSRAM by DMA. If it is full, frames are dropped and counted.
+- With 4 bits, each block's step size follows its largest value, in steps of 3 dB, so a weak burst on its own keeps most of its
+  detail. The rounding noise is about 20 dB below a block's strongest signal (15 dB for the weakest ones), against 20 to 48 dB with 8 bits:
+  something weak beside something strong suffers most.
 - Interrupts are off during a run, and the heap in the lent SRAM block is out of reach. Everything needed lives below `0x40820000`: in the
   scratch memory of `SPEC`, and in IRAM.
 
