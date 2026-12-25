@@ -18,7 +18,8 @@
  *
  * Each finished half is cut into 64-sample blocks. With a squelch level, only blocks above it (and two either side) are
  * kept; without one, everything is. Kept blocks are packed to 8-bit I/Q in place and moved by DMA into a FIFO in PSRAM,
- * which USB drains at its own pace meanwhile. When the FIFO is full, frames are dropped and counted, never blocked on. */
+ * which USB drains at its own pace meanwhile. With 4 bits a sample, every block gets its own step size, taken from its largest
+ * value, so a weak burst on its own keeps its detail and only what is weak beside something strong gets coarser. When the FIFO is full, frames are dropped and counted, never blocked on. */
 #include "recorder.h"
 #include <inttypes.h>
 #include <math.h>
@@ -66,7 +67,10 @@ static const uint8_t frame_blks[] = {0, 0, 16, 32, 32, 32};
 /* Every how manyth sample the squelch looks at: 8 at 20 MS/s, where there is no time for 4. */
 static const uint8_t power_step[] = {0, 0, 8, 4, 4, 4};
 #define MAX_BLKS   ((HALF + LATE_LIMIT + 64u + (PAD + 1u) * BLK) / BLK + 1u)
+#define SCALES     12u  /* step sizes for 4-bit samples: 2 * sqrt(2)^k, in units of the 10-bit samples */
 #define DMA_CYCLES_PER_BYTE 9 /* to PSRAM at 80 MHz quad: about 35 MB/s, with margin */
+#define DMA_LIMIT   (CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 500u) /* cycles: 0.5 ms */
+#define DMA_RETRIES 20u
 #define STASH      ((PAD + 1u) * BLK)
 
 #define DUMP_CTRL   0x600a9004u
@@ -78,10 +82,10 @@ static const uint8_t power_step[] = {0, 0, 8, 4, 4, 4};
 #define CTRL_RING   (BIT(17) | RING)
 
 typedef struct __attribute__((packed, aligned(4))) {
-    char magic[4];    /* "IQR1" */
+    char magic[4];    /* "IQR1"; "IQR4": 4-bit samples, and a frame_t's scales come before the payload */
     uint32_t seq;     /* frames, including dropped ones */
     uint64_t index;   /* sample number since the start of the run */
-    uint16_t samples; /* I, -Q byte pairs that follow */
+    uint16_t samples; /* I, -Q pairs that follow */
     uint8_t gain;     /* gain index of the first sample */
     uint8_t flags;    /* bit 0: samples before this frame were lost (not merely below the squelch) */
     uint32_t sum;     /* sum of the payload's little-endian 32-bit words */
@@ -91,13 +95,27 @@ typedef struct __attribute__((packed, aligned(4))) {
 _Static_assert(sizeof(rec_header_t) == 32, "REC header layout");
 
 typedef struct {
-    unsigned rate, hz;
+    rec_header_t h;
+    uint8_t scale[32]; /* one a block, 4-bit samples only */
+} frame_t;
+
+/* A 4-bit scale: code = (sample * mul / 1024 + bias) / 256, limited to 0-15. */
+typedef struct {
+    int32_t mul, bias_i, bias_q;
+    uint32_t limit; /* square of the largest value it is meant for */
+    uint32_t add, over; /* fast way, for steps that are powers of two: see block_pack4() */
+    unsigned shift;     /* 0: not possible */
+} scale_t;
+
+typedef struct {
+    unsigned rate, hz, bits;
+    unsigned burst; /* blocks to keep of each burst, 0 = all */
     uint64_t want; /* samples, 0 = until the host sends a byte */
     uint32_t threshold; /* for block_power(), 0 = keep everything */
     int dc_i, dc_q;
 } rec_config_t;
 
-enum { FAIL_NONE, FAIL_LATE, FAIL_START, FAIL_END, FAIL_HOST };
+enum { FAIL_NONE, FAIL_LATE, FAIL_START, FAIL_END, FAIL_HOST, FAIL_STALL, FAIL_DMA };
 enum { ST_IDLE, ST_POWER, ST_SELECT, ST_PACK, ST_READY };
 enum { DMA_IDLE, DMA_STORE, DMA_FETCH };
 
@@ -107,10 +125,11 @@ typedef struct {
     StaticTask_t tcb;
     uint32_t stash[STASH];
     uint8_t tx[2][512] __attribute__((aligned(32)));
-    rec_header_t head[2] __attribute__((aligned(32)));
+    frame_t head[2] __attribute__((aligned(32)));
     dma_descriptor_t out[3], in[4];
-    uint8_t hot[MAX_BLKS + PAD + 2];
+    uint8_t hot[MAX_BLKS + PAD + 2]; /* bit 0: over the squelch, bit 1: keep, from bit 2: scale */
     rec_config_t cfg;
+    scale_t scale[SCALES];
     /* result */
     uint32_t fail, detail, units, late_max, frames, slice_max, lost, fifo_max, unfinished;
     uint64_t index, kept, elapsed_us, sent;
@@ -119,13 +138,15 @@ typedef struct {
     uint32_t *p;
     uint8_t *packed;
     uint64_t p_index;
-    unsigned state, blks, decide, at, stash_n, hang, lost_pending;
+    unsigned state, blks, decide, at, stash_n, hang, lost_pending, run, quiet;
     bool staged; /* a packed frame waits for the DMA */
     unsigned f_first, f_blks, f_done, f_gain, head_i;
     uint32_t f_sum, seq;
     /* FIFO */
     uint32_t fifo_head, fifo_tail, fifo_used, store_bytes, fetch_bytes;
-    unsigned dma;
+    unsigned dma, dma_retries;
+    uint32_t dma_start;
+    uint64_t cycles[5]; /* cycles: by state, and USB with DMA polling */
     int32_t cycles_left; /* until this half must be handed back */
     unsigned tx_len[2], tx_pos, tx_i, tx_fill;
     int64_t progress;
@@ -156,6 +177,7 @@ static void dma_link(dma_descriptor_t *d, void *buffer, unsigned bytes, bool las
 }
 
 static void dma_go(void) {
+    R->dma_start = esp_cpu_get_cycle_count();
     ahb_dma_ll_rx_reset_channel(&AHB_DMA, dma_ch);
     ahb_dma_ll_tx_reset_channel(&AHB_DMA, dma_ch);
     ahb_dma_ll_rx_clear_interrupt_status(&AHB_DMA, dma_ch, UINT32_MAX);
@@ -179,7 +201,15 @@ static void fifo_chain(dma_descriptor_t *d, uint32_t at, uint32_t bytes) {
 
 static void dma_poll(void) {
     if (R->dma == DMA_IDLE) return;
-    if (!(ahb_dma_ll_rx_get_interrupt_status(&AHB_DMA, dma_ch, true) & GDMA_LL_EVENT_RX_SUC_EOF)) return;
+    if (!(ahb_dma_ll_rx_get_interrupt_status(&AHB_DMA, dma_ch, true) & GDMA_LL_EVENT_RX_SUC_EOF)) {
+        if (esp_cpu_get_cycle_count() - R->dma_start > DMA_LIMIT && R->dma_retries < DMA_RETRIES) { /* a transfer takes 0.15 ms at most */
+            R->dma_retries++;
+            for (dma_descriptor_t *d = R->in; d; d = d->next) d->dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
+            for (dma_descriptor_t *d = R->out; d; d = d->next) d->dw0.owner = DMA_DESCRIPTOR_BUFFER_OWNER_DMA;
+            dma_go();
+        }
+        return;
+    }
     if (R->dma == DMA_STORE) {
         if (!R->fifo_used) R->progress = esp_timer_get_time(); /* the host-stall clock starts with something to read */
         R->fifo_used += R->store_bytes;
@@ -248,6 +278,88 @@ IRAM_ATTR __attribute__((noinline)) static uint32_t block_pack(const uint32_t *p
     return sum;
 }
 
+/* As block_power(), and the square of the largest value looked at. */
+IRAM_ATTR __attribute__((noinline)) static uint32_t block_level(const uint32_t *p, unsigned step, int dc_i, int dc_q, uint32_t *peak) {
+    uint32_t sum = 0, top = 0;
+    for (const uint32_t *end = p + BLK; p < end; p += step) {
+        uint32_t w = *p;
+        int32_t i = ((int32_t)(w << 22) >> 22) - dc_i, q = ((int32_t)(w << 12) >> 22) - dc_q;
+        uint32_t a = i * i, b = q * q;
+        sum += a + b;
+        if (a > top) top = a;
+        if (b > top) top = b;
+    }
+    *peak = top;
+    return sum;
+}
+
+/* 4-bit I (low half of the byte) and -Q. In place.
+ *
+ * Fast way, both values at once: flip the sign bits, so that each 10-bit field holds sample + 512, and add 512 + 8 steps - DC
+ * to each. A sample in range then carries out of its field exactly once (`add` allows for I's carry into -Q) and leaves
+ * code * step + rest, so the code is four bits of the field. Anything above them (`over`) means out of range: those four samples
+ * go the slow way, with limits. */
+IRAM_ATTR __attribute__((noinline)) static uint32_t block_pack4(const uint32_t *p, uint32_t *out, const scale_t *s) {
+    const int32_t mul = s->mul, bi = s->bias_i, bq = s->bias_q;
+    const uint32_t add = s->add, over = s->over;
+    const unsigned shift = s->shift;
+    uint32_t sum = 0;
+    /* Slow way. A sample's 10 bits at the top of the word are the sample times 2^22, so the high word of the product is
+     * sample * mul / 1024. Below -Q sit the bits of I, less than one unit. */
+#define HIGH(x) ((int32_t)(((int64_t)(int32_t)(x) * mul) >> 32))
+#define LIMIT(c) do { if ((uint32_t)(c) > 15) (c) = (c) < 0 ? 0 : 15; } while (0)
+#define CODE(x, w) do { int32_t i = (HIGH((w) << 22) + bi) >> 8, q = (HIGH((w) << 12) + bq) >> 8; LIMIT(i); LIMIT(q); (x) = i | q << 4; } while (0)
+    /* Two samples 16 bits apart: their codes are at 0 and 16 (I), 10 and 26 (-Q) once shifted. */
+#define PAIR(v, w) (((v) >> shift & 0x3fff) | (w) >> shift << 16)
+#define CODES(x) (((x) & 0x000f000fu) | ((x) >> 6 & 0x00f000f0u))
+    for (const uint32_t *end = p + BLK; p < end; p += 4) {
+        uint32_t a = p[0], b = p[1], c = p[2], d = p[3], x, y;
+        if (shift) {
+            const uint32_t e = (a ^ 0x80200u) + add, f = (b ^ 0x80200u) + add, g = (c ^ 0x80200u) + add, h = (d ^ 0x80200u) + add;
+            if (__builtin_expect(!((e | f | g | h) & over), 1)) {
+                x = PAIR(e, g);
+                y = PAIR(f, h);
+                x = CODES(x) | CODES(y) << 8;
+                *out++ = x;
+                sum += x;
+                continue;
+            }
+        }
+        CODE(x, a);
+        CODE(y, b);
+        x |= y << 8;
+        CODE(y, c);
+        x |= y << 16;
+        CODE(y, d);
+        x |= y << 24;
+        *out++ = x;
+        sum += x;
+    }
+#undef PAIR
+#undef CODES
+#undef CODE
+#undef LIMIT
+#undef HIGH
+    return sum;
+}
+
+/* Codes 0 to 15 stand for -7.5 to 7.5 steps. The squelch looks at every fourth sample only, so leave 15 % above its peak. */
+static void make_scales(scale_t *s, int dc_i, int dc_q) {
+    for (unsigned k = 0; k < SCALES; k++, s++) {
+        const float step = 2 * powf(2, k / 2.0f), top = 8 * step / 1.15f;
+        s->mul = lrintf(262144 / step);
+        s->bias_i = lrintf(2048 - dc_i * 256 / step);
+        s->bias_q = lrintf(2048 - dc_q * 256 / step);
+        s->limit = k >= SCALES - 2 ? UINT32_MAX : (uint32_t)(top * top);
+        s->shift = 0;
+        const int eight = 16 << k / 2, off_i = 512 + eight - dc_i, off_q = 512 + eight - dc_q - 1; /* -1: I's carry */
+        if (k & 1 || eight >= 512 || off_i < 0 || off_i > 1023 || off_q < 0 || off_q > 1023) continue; /* no spare bits to see an overflow */
+        s->shift = 1 + k / 2;
+        s->add = off_i | off_q << 10;
+        s->over = (1024 - 2 * eight) * 1025u;
+    }
+}
+
 static void lose(uint32_t samples) {
     R->lost += samples;
     R->lost_pending = 1;
@@ -284,7 +396,9 @@ static void give_up(void) {
 }
 
 static void store_frame(void) {
-    const unsigned samples = R->f_blks * BLK, bytes = samples * 2, total = bytes + sizeof(rec_header_t);
+    const bool four = R->cfg.bits == 4;
+    const unsigned samples = R->f_blks * BLK, bytes = four ? samples : samples * 2;
+    const unsigned head = four ? sizeof(frame_t) : sizeof(rec_header_t), total = bytes + head;
     if (R->cycles_left < (int32_t)(total * DMA_CYCLES_PER_BYTE + 2000)) { /* the bank would leave mid-transfer */
         give_up();
         return;
@@ -293,8 +407,14 @@ static void store_frame(void) {
         lose(samples);
         R->seq++;
     } else {
-        rec_header_t *h = &R->head[R->head_i ^= 1];
-        *h = (rec_header_t){.magic = {'I', 'Q', 'R', '1'},
+        frame_t *f = &R->head[R->head_i ^= 1];
+        if (four) {
+            const uint32_t *w = (const uint32_t *)f->scale;
+            for (unsigned j = 0; j < sizeof(f->scale); j++) f->scale[j] = j < R->f_blks ? R->hot[R->f_first + j] >> 2 : 0;
+            __asm__ volatile("" ::: "memory");
+            for (unsigned j = 0; j < sizeof(f->scale) / 4; j++) R->f_sum += w[j];
+        }
+        f->h = (rec_header_t){.magic = {'I', 'Q', 'R', four ? '4' : '1'},
                             .seq = R->seq++,
                             .index = R->p_index + R->f_first * BLK,
                             .samples = samples,
@@ -303,8 +423,8 @@ static void store_frame(void) {
                             .sum = R->f_sum,
                             .lost = R->lost};
         R->lost_pending = 0;
-        uint8_t *src = R->packed + R->f_first * BLK * 2;
-        dma_link(&R->out[0], h, sizeof(*h), false);
+        uint8_t *src = R->packed + R->f_first * (four ? BLK : BLK * 2);
+        dma_link(&R->out[0], f, head, false);
         if (bytes > 4064) {
             dma_link(&R->out[1], src, 4064, false);
             dma_link(&R->out[2], src + 4064, bytes - 4064, true);
@@ -327,7 +447,15 @@ static void work(void) {
     switch (R->state) {
     case ST_POWER: {
         unsigned end = R->at + 4 < R->blks ? R->at + 4 : R->blks;
-        for (; R->at < end; R->at++)
+        if (R->cfg.bits == 4) {
+            for (; R->at < end; R->at++) {
+                uint32_t peak, power = block_level(R->p + R->at * BLK, power_step[R->cfg.rate], R->cfg.dc_i, R->cfg.dc_q, &peak);
+                const unsigned by = R->cfg.rate < 5 ? 2 : 1; /* only 4 MS/s leaves time for the steps in between */
+                unsigned k = 0;
+                while (peak > R->scale[k].limit) k += by;
+                R->hot[R->at] = (!R->cfg.threshold || power > R->cfg.threshold) | k << 2;
+            }
+        } else for (; R->at < end; R->at++)
             R->hot[R->at] = !R->cfg.threshold ||
                             block_power(R->p + R->at * BLK, power_step[R->cfg.rate], R->cfg.dc_i, R->cfg.dc_q) > R->cfg.threshold;
         if (R->at == R->blks) R->state = ST_SELECT;
@@ -344,6 +472,17 @@ static void work(void) {
                 near = true;
                 R->hang--;
             }
+            if (R->cfg.burst) { /* a burst ends with PAD quiet blocks */
+                if (R->hot[j] & 1) {
+                    R->run++;
+                    R->quiet = 0;
+                } else if (++R->quiet >= PAD)
+                    R->run = 0;
+                if (R->run > R->cfg.burst) {
+                    near = false;
+                    R->hang = 0; /* nothing of its end either */
+                }
+            }
             if (near) R->hot[j] |= 2;
         }
         R->at = 0;
@@ -358,7 +497,10 @@ static void work(void) {
         }
         for (unsigned k = 0; k < 4 && R->f_done < R->f_blks; k++, R->f_done++) {
             unsigned b = R->f_first + R->f_done;
-            R->f_sum += block_pack(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK * 2));
+            if (R->cfg.bits == 4)
+                R->f_sum += block_pack4(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK), &R->scale[R->hot[b] >> 2]);
+            else
+                R->f_sum += block_pack(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK * 2));
         }
         if (R->f_done == R->f_blks) R->staged = true;
         break;
@@ -465,6 +607,7 @@ static void run(void) {
             goto stop;
         }
     for (;;) {
+        const uint32_t half_start = esp_cpu_get_cycle_count();
         /* Until the switch point: work in short pieces, output, and the bank's next turn. */
         unsigned done;
         for (;;) {
@@ -473,6 +616,11 @@ static void run(void) {
             uint32_t c0 = esp_cpu_get_cycle_count();
             R->cycles_left = (int32_t)((HALF - done) * cycles_per_sample) - PREPARE_CYCLES;
             dma_poll();
+            if (c0 - half_start > 4 * HALF * cycles_per_sample) { /* the engine stands still */
+                fail(FAIL_STALL, done);
+                goto stop;
+            }
+            const unsigned state = R->state;
             if (!other_ready) {
                 if (R->state == ST_READY && R->dma != DMA_STORE) {
                     prepare_bank(!cur);
@@ -483,8 +631,13 @@ static void run(void) {
                 } else
                     work();
             }
+            uint32_t c1 = esp_cpu_get_cycle_count();
             usb_poll();
             uint32_t spent = esp_cpu_get_cycle_count() - c0;
+            if (!other_ready) {
+                R->cycles[state < 4 ? state : 0] += c1 - c0;
+                R->cycles[4] += spent - (c1 - c0);
+            }
             if (spent > R->slice_max) R->slice_max = spent;
         }
         unsigned late = done - HALF;
@@ -557,7 +710,15 @@ static void drain(void) {
             yield_at = esp_timer_get_time();
         }
     }
-    while (R->dma != DMA_IDLE) dma_poll();
+    for (int64_t t0 = esp_timer_get_time(); R->dma != DMA_IDLE;) {
+        dma_poll();
+        if (esp_timer_get_time() - t0 > 100000) {
+            fail(FAIL_DMA, R->dma);
+            ahb_dma_ll_rx_reset_channel(&AHB_DMA, dma_ch);
+            ahb_dma_ll_tx_reset_channel(&AHB_DMA, dma_ch);
+            break;
+        }
+    }
 }
 
 static void recorder_task(void *arg) {
@@ -598,9 +759,10 @@ static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
 
 static const unsigned rates[] = {80000000, 40000000, 20000000, 10000000, 8000000, 4000000};
 
-static void record(unsigned ms, unsigned rate, float squelch_db) {
-    static const char *const names[] = {"ok", "late", "start", "end", "host"};
-    rec_config_t c = {.rate = rate, .hz = rates[rate], .want = (uint64_t)ms * (rates[rate] / 1000)};
+static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, unsigned burst_us) {
+    static const char *const names[] = {"ok", "late", "start", "end", "host", "stall", "dma"};
+    rec_config_t c = {.rate = rate, .hz = rates[rate], .bits = bits, .want = (uint64_t)ms * (rates[rate] / 1000)};
+    if (burst_us) c.burst = (burst_us * (rates[rate] / 1000000) + BLK - 1) / BLK;
     float floor_dbfs;
     if (!measure(&c, squelch_db, &floor_dbfs)) return;
     spectrum_scratch_t s = spectrum_scratch();
@@ -611,12 +773,13 @@ static void record(unsigned ms, unsigned rate, float squelch_db) {
     R = s.p;
     memset(R, 0, sizeof(*R));
     R->cfg = c;
+    make_scales(R->scale, c.dc_i, c.dc_q);
     R->progress = esp_timer_get_time();
     unsigned saved[2];
     hook->prepare(saved);
-    char h[320];
-    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"fifo\":%" PRIu32 "}\n",
-             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, fifo_size);
+    char h[480];
+    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"burst_us\":%u,\"fifo\":%" PRIu32 "}\n",
+             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, bits, burst_us, fifo_size);
     reply(h);
     for (int64_t t0 = esp_timer_get_time(); !usb_serial_jtag_ll_txfifo_writable();)
         if (esp_timer_get_time() - t0 > 1000000) { /* the host is gone: nobody to record for */
@@ -635,9 +798,11 @@ static void record(unsigned ms, unsigned rate, float squelch_db) {
     snprintf(h, sizeof(h),
              "RECEND {\"status\":\"%s\",\"detail\":%" PRIu32 ",\"halves\":%" PRIu32 ",\"samples\":%" PRIu64 ",\"us\":%" PRIu64
              ",\"kept\":%" PRIu64 ",\"lost\":%" PRIu32 ",\"unfinished\":%" PRIu32 ",\"frames\":%" PRIu32 ",\"seq\":%" PRIu32
-             ",\"late_max\":%" PRIu32 ",\"slice_max\":%" PRIu32 ",\"fifo_max\":%" PRIu32 ",\"by_host\":%d,\"heap_ok\":%d,\"stack\":%u}\n",
+             ",\"late_max\":%" PRIu32 ",\"slice_max\":%" PRIu32 ",\"fifo_max\":%" PRIu32 ",\"by_host\":%d,\"heap_ok\":%d,\"stack\":%u,\"dma_retries\":%u,"
+             "\"kcycles\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]}\n",
              names[R->fail], R->detail, R->units, R->index, R->elapsed_us, R->kept, R->lost, R->unfinished, R->frames, R->seq,
-             R->late_max, R->slice_max, R->fifo_max, R->by_host, heap_ok, stack_left);
+             R->late_max, R->slice_max, R->fifo_max, R->by_host, heap_ok, stack_left, R->dma_retries, R->cycles[0] / 1000, R->cycles[1] / 1000,
+             R->cycles[2] / 1000, R->cycles[3] / 1000, R->cycles[4] / 1000);
     reply(h);
     if (!heap_ok) {
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -685,7 +850,7 @@ out:
 }
 
 bool recorder_command(const char *line) {
-    unsigned ms, rate, tenths = 0;
+    unsigned ms, rate, tenths = 0, bits = 8, burst_us = 0;
     char extra;
     if (!strcmp(line, "MEM?")) {
         char h[160];
@@ -701,11 +866,12 @@ bool recorder_command(const char *line) {
         return true;
     }
     if (strncmp(line, "REC ", 4)) return false;
-    int f = sscanf(line, "REC %u %u %u %c", &ms, &rate, &tenths, &extra);
-    if (f < 2 || f > 3 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400) reply("ERR rec_args\n");
+    int f = sscanf(line, "REC %u %u %u %u %u %c", &ms, &rate, &tenths, &bits, &burst_us, &extra);
+    if (f < 2 || f > 5 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 || burst_us > 1000000 || (burst_us && !tenths) ||
+        (bits != 8 && (bits != 4 || rate < 3)) /* 4 bits take too long at 20 MS/s */) reply("ERR rec_args\n");
     else if (!fifo) reply("ERR rec_no_psram\n");
     else if (burst_serial_port() == BURST_SERIAL_UART) reply("ERR rec_transport\n");
-    else record(ms, rate, tenths / 10.0f);
+    else record(ms, rate, tenths / 10.0f, bits, burst_us);
     return true;
 }
 
