@@ -22,6 +22,8 @@ static bool capsniff_command(const char *s) { return false; }
 static bool wifi_sniff_command(const char *s, void (*r)(void)) { return false; }
 static bool wifi_survey_command(const char *s, void (*r)(void)) { return false; }
 static bool zb_survey_command(const char *s, void (*r)(void)) { return false; }
+static bool recorder_command(const char *s) { return false; }
+static bool recorder_available(void) { return true; }
 static bool burst_gpio_command(const char *s) { return false; }
 #include <inttypes.h>
 #include <stdio.h>
@@ -79,6 +81,9 @@ static void command(const char *s) { char line[128];snprintf(line,sizeof(line),"
 int main(void) {
  command("INFO");assert(!strcmp(response,BURST_ID " 6 burst 16380\n"));
  command("CAPS");assert(strstr(response,"SERIALLEASE"));assert(strstr(response,"IQ8"));assert(strstr(response,"TUNEEXT"));
+#if CONFIG_IDF_TARGET_ESP32C5
+ assert(strstr(response," REC DUALSERIAL\n"));
+#endif
  command("RANGE?");assert(!strcmp(response,"RANGE 100 6000 1\n"));
  for(unsigned f=100;f<=6000;f++){char cmd[32];snprintf(cmd,sizeof(cmd),"FREQ %u",f);command(cmd);assert(!strcmp(response,"OK\n") && frequency_mhz==f);}
  command("CAPS");assert(strstr(response,"DUALSERIAL"));

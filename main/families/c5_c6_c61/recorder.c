@@ -61,7 +61,10 @@ SOC_RESERVE_MEMORY_REGION(BANK_B, BANK_B + BANK_B_WORDS * 4u, c5_rec_bank);
 
 #define BLK        64u /* samples per squelch block */
 #define PAD        2u  /* blocks kept before and after a hot one */
-#define FRAME_BLKS 32u /* longest frame: 2048 samples */
+/* Longest frame in blocks, by rate code. A frame has to reach PSRAM before its bank leaves, so the fast rates need short ones. */
+static const uint8_t frame_blks[] = {4, 4, 16, 32, 32, 32};
+/* Every how manyth sample the squelch looks at: 8 where there is no time for 4. */
+static const uint8_t power_step[] = {8, 8, 8, 4, 4, 4};
 #define MAX_BLKS   ((HALF + LATE_LIMIT + 64u + (PAD + 1u) * BLK) / BLK + 1u)
 #define DMA_CYCLES_PER_BYTE 9 /* to PSRAM at 80 MHz quad: about 35 MB/s, with margin */
 #define STASH      ((PAD + 1u) * BLK)
@@ -90,7 +93,7 @@ _Static_assert(sizeof(rec_header_t) == 32, "REC header layout");
 typedef struct {
     unsigned rate, hz;
     uint64_t want; /* samples, 0 = until the host sends a byte */
-    uint32_t threshold; /* sum of 16 |x|^2, 0 = keep everything */
+    uint32_t threshold; /* for block_power(), 0 = keep everything */
     int dc_i, dc_q;
 } rec_config_t;
 
@@ -202,16 +205,17 @@ static void usb_poll(void) {
         dma_go();
     }
     unsigned n = R->tx_len[R->tx_i];
-    if (!n || !usb_serial_jtag_ll_txfifo_writable()) return;
+    if (!n || !usb_serial_jtag_ll_txfifo_writable()) return; /* writable: room for a whole packet */
     n -= R->tx_pos;
     if (n > 64) n = 64;
     const uint8_t *s = R->tx[R->tx_i] + R->tx_pos;
-    int sent = usb_serial_jtag_ll_write_txfifo(s, n);
-    usb_serial_jtag_ll_txfifo_flush();
-    R->tx_pos += sent;
-    R->sent += sent;
-    if (sent) R->progress = esp_timer_get_time();
-    if (R->tx_pos == R->tx_len[R->tx_i]) {
+    for (const uint8_t *end = s + n; s < end; s++) USB_SERIAL_JTAG.ep1.val = *s;
+    R->tx_pos += n;
+    R->sent += n;
+    R->progress = esp_timer_get_time();
+    const bool chunk_done = R->tx_pos == R->tx_len[R->tx_i];
+    if (n < 64 || (chunk_done && !R->fifo_used)) usb_serial_jtag_ll_txfifo_flush(); /* a full packet leaves by itself */
+    if (chunk_done) {
         R->tx_len[R->tx_i] = R->tx_pos = 0;
         R->tx_i ^= 1;
     }
@@ -219,10 +223,10 @@ static void usb_poll(void) {
 
 /* ---- samples ---- */
 
-/* Sum of |x|^2 over every fourth sample of a block, less the DC offset. */
-IRAM_ATTR __attribute__((noinline)) static uint32_t block_power(const uint32_t *p, int dc_i, int dc_q) {
+/* Sum of |x|^2 over every step-th sample of a block, less the DC offset. */
+IRAM_ATTR __attribute__((noinline)) static uint32_t block_power(const uint32_t *p, unsigned step, int dc_i, int dc_q) {
     uint32_t sum = 0;
-    for (const uint32_t *end = p + BLK; p < end; p += 4) {
+    for (const uint32_t *end = p + BLK; p < end; p += step) {
         uint32_t w = *p;
         int32_t i = ((int32_t)(w << 22) >> 22) - dc_i, q = ((int32_t)(w << 12) >> 22) - dc_q;
         sum += (uint32_t)(i * i) + (uint32_t)(q * q);
@@ -257,7 +261,7 @@ static void next_frame(void) {
         return;
     }
     unsigned n = 1;
-    while (n < FRAME_BLKS && R->at + n < R->decide && (R->hot[R->at + n] & 2)) n++;
+    while (n < frame_blks[R->cfg.rate] && R->at + n < R->decide && (R->hot[R->at + n] & 2)) n++;
     R->f_first = R->at;
     R->f_blks = n;
     R->f_done = 0;
@@ -324,7 +328,7 @@ static void work(void) {
         unsigned end = R->at + 4 < R->blks ? R->at + 4 : R->blks;
         for (; R->at < end; R->at++)
             R->hot[R->at] = !R->cfg.threshold ||
-                            block_power(R->p + R->at * BLK, R->cfg.dc_i, R->cfg.dc_q) > R->cfg.threshold;
+                            block_power(R->p + R->at * BLK, power_step[R->cfg.rate], R->cfg.dc_i, R->cfg.dc_q) > R->cfg.threshold;
         if (R->at == R->blks) R->state = ST_SELECT;
         break;
     }
@@ -572,7 +576,7 @@ static int by_value(const void *a, const void *b) {
 static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
     const uint32_t *d;
     unsigned us;
-    const unsigned n = 16320, blocks = n / BLK;
+    const unsigned n = 16320, blocks = n / BLK, step = power_step[c->rate];
     if (!hook->snapshot(n, c->rate, &d, &us)) return false; /* it has replied */
     int64_t si = 0, sq = 0;
     for (unsigned j = 0; j < n; j++) {
@@ -582,10 +586,10 @@ static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
     c->dc_i = (int)lrintf((float)si / n);
     c->dc_q = (int)lrintf((float)sq / n);
     uint32_t *power = (uint32_t *)d; /* in place: block j's result lands in words already read */
-    for (unsigned j = 0; j < blocks; j++) power[j] = block_power(d + j * BLK, c->dc_i, c->dc_q);
+    for (unsigned j = 0; j < blocks; j++) power[j] = block_power(d + j * BLK, step, c->dc_i, c->dc_q);
     qsort(power, blocks, sizeof(*power), by_value);
     float floor = power[blocks / 4] ? power[blocks / 4] : 1;
-    *floor_dbfs = 10 * log10f(floor / 16 / (512.0f * 512.0f));
+    *floor_dbfs = 10 * log10f(floor / (BLK / step) / (512.0f * 512.0f));
     float t = squelch_db > 0 ? floor * powf(10, squelch_db / 10) : 0;
     c->threshold = t > 4e9f ? 4000000000u : t > 0 && t < 1 ? 1 : (uint32_t)t;
     return true;
@@ -636,8 +640,8 @@ static void record(unsigned ms, unsigned rate, float squelch_db) {
     }
 }
 
-/* USBTEST <KiB> <mode>: how fast the USB port really is. Mode 0: as burst_serial_send() writes. 1: no flush after full
- * packets (the hardware sends those by itself). 2: as 1, with plain register writes. */
+/* USBTEST <KiB> <mode>: how fast the USB port really is. Mode 0: burst_serial_send(). 1: the LL write call, no
+ * flush after full packets (the hardware sends those by itself). 2: as 1, with plain register writes. */
 static void usb_test(unsigned kib, unsigned mode) {
     char h[96];
     uint8_t *b = heap_caps_malloc(1024, MALLOC_CAP_INTERNAL);

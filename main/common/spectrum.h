@@ -3,7 +3,6 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
-#include "sdkconfig.h"
 typedef bool (*spectrum_acquire_fn)(unsigned n, unsigned rate, const uint32_t **words, unsigned *elapsed_us);
 bool spectrum_command(const char *line, unsigned frequency_mhz, spectrum_acquire_fn acquire);
 
@@ -19,11 +18,9 @@ typedef struct {
 } spectrum_workspace_t;
 spectrum_workspace_t spectrum_workspace(void);
 
-#if CONFIG_IDF_TARGET_ESP32C5
-/* The power sums, lent to the recorder (recorder.c) between spectra: static memory below the RF dump banks. */
+/* C5 only. The power sums, lent to the recorder (recorder.c) between spectra: static memory below the RF dump banks. */
 typedef struct {
     void *p;
     unsigned size;
 } spectrum_scratch_t;
 spectrum_scratch_t spectrum_scratch(void);
-#endif

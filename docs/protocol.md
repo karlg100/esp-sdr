@@ -74,6 +74,7 @@ The separate [S31 streaming firmware](s31-streaming.md#iq-packets) sends
 
 ## Streaming modes
 
+- Gap-free recording with a squelch on the C5 (`REC`): [recorder.md](recorder.md)
 - On-chip spectra (`SPEC`, all chips): [spectrum.md](spectrum.md)
 - Continuous decimated I/Q on the S3 (`IQS`): [iq-stream.md](iq-stream.md)
 - Continuous I/Q over Ethernet/USB on the S31 (separate firmware): [s31-streaming.md](s31-streaming.md)

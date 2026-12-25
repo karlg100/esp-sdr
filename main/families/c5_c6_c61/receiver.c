@@ -420,27 +420,29 @@ static void handle_command(char *line) {
     unsigned rate __attribute__((unused)); /* only the diagnostic probes use it */
     char extra;
     if (!strcmp(line, "CAPS")) {
-        reply(
-            "CAPS VERSION GPIO SPEC SPECN SPECCAPS SPECSTAT DCT UARTBAUD RXLIMITS GAIN HWAGC IQ8 SERIALLEASE"
-            " TUNEEXT"
 #if CONFIG_IDF_TARGET_ESP32C6
-            " RX40 RX16"
+#define CAPS_FILTER " RX40 RX16"
 #else
-            " LPF LPF12"
+#define CAPS_FILTER " LPF LPF12"
 #endif
-            " ALPF SNIFF CAPSNIFF SURVEY"
 #if CONFIG_IDF_TARGET_ESP32C5
-            " ZSURVEY"
+#define CAPS_ZSURVEY " ZSURVEY"
+#else
+#define CAPS_ZSURVEY
 #endif
-        );
-#if CONFIG_IDF_TARGET_ESP32C5
-        if (recorder_available()) reply(" REC");
-#endif
-        reply(""
 #if CONFIG_ESP_SDR_UART_ENABLED
-            " DUALSERIAL"
+#define CAPS_END " DUALSERIAL\n"
+#else
+#define CAPS_END "\n"
 #endif
-            "\n");
+#define CAPS_LIST                                                                                            \
+    "CAPS VERSION GPIO SPEC SPECN SPECCAPS SPECSTAT DCT UARTBAUD RXLIMITS GAIN HWAGC IQ8 SERIALLEASE"        \
+    " TUNEEXT" CAPS_FILTER " ALPF SNIFF CAPSNIFF SURVEY" CAPS_ZSURVEY
+#if CONFIG_IDF_TARGET_ESP32C5
+        reply(recorder_available() ? CAPS_LIST " REC" CAPS_END : CAPS_LIST CAPS_END); /* it needs PSRAM */
+#else
+        reply(CAPS_LIST CAPS_END);
+#endif
     }
 #if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
     else if (sscanf(line, "BANDWIDTH %u %c", &n, &extra) == 1 &&
