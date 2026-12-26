@@ -41,10 +41,9 @@ static void IRAM_ATTR offered(spi_slave_transaction_t *t) {
 
 static bool start(void) {
     if (open) return true;
-    level = 0;
     const gpio_config_t ready = {.pin_bit_mask = 1ull << PIN_READY, .mode = GPIO_MODE_OUTPUT};
     gpio_config(&ready);
-    gpio_set_level(PIN_READY, 0);
+    gpio_set_level(PIN_READY, level); /* after a stop, no change: the host would count it as a block */
     const spi_bus_config_t bus = {
         .mosi_io_num = -1, .miso_io_num = PIN_DATA, .sclk_io_num = PIN_CLOCK, .quadwp_io_num = -1, .quadhd_io_num = -1,
         .max_transfer_sz = SPI_OUT_BLOCK,
