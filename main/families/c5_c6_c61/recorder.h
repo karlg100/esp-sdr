@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "lo_hop.h"
 
 typedef struct {
     unsigned (*frequency_mhz)(void);
@@ -9,6 +10,7 @@ typedef struct {
     void (*restore)(const unsigned saved[2]);
     /* One ordinary snapshot, for the noise floor and DC offset. */
     bool (*snapshot)(unsigned n, unsigned rate, const uint32_t **data, unsigned *elapsed);
+    void (*learn)(unsigned mhz, lo_hop_t at[2]); /* settings for hops: [0] the current frequency, where it ends up again, [1] mhz */
 } recorder_hooks_t;
 
 /* Call once at boot, after the Wi-Fi stack is up. Without PSRAM it only leaves REC unavailable. */

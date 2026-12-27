@@ -233,7 +233,18 @@ static void rec_prepare(unsigned saved[2]) {
     prepare_rx();
     rx_analog_apply(saved);
 }
-static const recorder_hooks_t recorder_hooks = {rec_frequency, rec_prepare, rx_analog_restore, spectrum_acquire};
+/* Tune to `mhz` and back the ordinary way, and remember both settings. The gain table's DC values stay the home frequency's. */
+static void rec_learn(unsigned mhz, lo_hop_t at[2]) {
+    const unsigned home = frequency_mhz;
+    for (unsigned j = 2; j--;) {
+        frequency_mhz = j ? mhz : home;
+        calibrated_mhz = j ? mhz : 0; /* only the home frequency needs it */
+        rx_ready = false;
+        prepare_rx();
+        lo_hop_learn(&at[j]);
+    }
+}
+static const recorder_hooks_t recorder_hooks = {rec_frequency, rec_prepare, rx_analog_restore, spectrum_acquire, rec_learn};
 #endif
 
 #if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
@@ -439,7 +450,7 @@ static void handle_command(char *line) {
     "CAPS VERSION GPIO SPEC SPECN SPECCAPS SPECSTAT DCT UARTBAUD RXLIMITS GAIN HWAGC IQ8 SERIALLEASE"        \
     " TUNEEXT" CAPS_FILTER " ALPF SNIFF CAPSNIFF SURVEY" CAPS_ZSURVEY
 #if CONFIG_IDF_TARGET_ESP32C5
-        reply(recorder_available() ? CAPS_LIST " REC REC4 SPI" CAPS_END : CAPS_LIST CAPS_END); /* it needs PSRAM */
+        reply(recorder_available() ? CAPS_LIST " REC REC4 SPI RECHOP" CAPS_END : CAPS_LIST CAPS_END); /* it needs PSRAM */
 #else
         reply(CAPS_LIST CAPS_END);
 #endif
