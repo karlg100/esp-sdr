@@ -314,7 +314,9 @@ static bool ring_test(const char *line) {
 static void handle_command(char *line);
 
 void app_main(void) {
-
+#if CONFIG_IDF_TARGET_ESP32C5
+    recorder_reserve();
+#endif
     esp_log_level_set("*", ESP_LOG_NONE);
     esp_err_t e = nvs_flash_init();
     if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -462,7 +464,7 @@ static void handle_command(char *line) {
     "CAPS VERSION GPIO SPEC SPECN SPECCAPS SPECSTAT DCT UARTBAUD RXLIMITS GAIN HWAGC IQ8 SERIALLEASE"        \
     " TUNEEXT" CAPS_FILTER " ALPF SNIFF CAPSNIFF SURVEY" CAPS_ZSURVEY
 #if CONFIG_IDF_TARGET_ESP32C5
-        reply(recorder_available() ? CAPS_LIST " REC REC4 SPI RECHOP" CAPS_END : CAPS_LIST CAPS_END); /* it needs PSRAM */
+        reply(recorder_available() ? CAPS_LIST " REC REC4 SPI RECHOP REC1M" CAPS_END : CAPS_LIST CAPS_END); /* it needs a FIFO */
 #else
         reply(CAPS_LIST CAPS_END);
 #endif

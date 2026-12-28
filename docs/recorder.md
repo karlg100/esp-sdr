@@ -1,15 +1,16 @@
 # `REC`: gap-free recording (ESP32-C5)
 
 `CAP16` fills 16,380 samples of SRAM, stops, and then spends about 45 ms on USB, so it hears 2 to 8 % of the time. `REC` never
-stops the receiver. It drops the silence on the chip, keeps what is left in PSRAM and sends it over native USB meanwhile.
+stops the receiver. It drops the silence on the chip, keeps what is left in memory and sends it over native USB or SPI meanwhile.
 
-It needs a C5 with PSRAM (tested with an 8 MB ESP32-C5HR8) and the native USB port. `CAPS` lists `REC` when it is available.
+It needs a C5 and its native USB port. PSRAM is found and used by itself, whatever its size; without any, a small buffer in SRAM does its
+work (see [Memory](#memory)). Tested with an 8 MB ESP32-C5HR8. `CAPS` lists `REC` when it is available.
 
 ## Commands
 
 | Command | Meaning |
 | --- | --- |
-| `REC <ms> <rate_code> [squelch] [bits] [burst] [link]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 8 and 4 MS/s, which takes half the room (10 MS/s is accepted, but a long signal loses about a third there). `burst` (needs a squelch): keep only about the first so many microseconds of each burst, rounded up to blocks of 64 samples; what is cut counts neither as kept nor as lost. `CAPS` lists `REC4` when `bits` and `burst` are known. `link`: 0 sends the frames over USB, 1 over SPI, 2 over SPI with data half a clock earlier. `CAPS` lists `SPI` when that is possible. |
+| `REC <ms> <rate_code> [squelch] [bits] [burst] [link]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s; 6 and 7: 2 and 1 MS/s, where `CAPS` lists `REC1M`. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 8 MS/s and less, which takes half the room (10 MS/s is accepted, but a long signal loses about a third there). `burst` (needs a squelch): keep only about the first so many microseconds of each burst, rounded up to blocks of 64 samples; what is cut counts neither as kept nor as lost. `CAPS` lists `REC4` when `bits` and `burst` are known. `link`: 0 sends the frames over USB, 1 over SPI, 2 over SPI with data half a clock earlier. `CAPS` lists `SPI` when that is possible. |
 | `REC <ms> <rate_code> <squelch> <bits> <burst> <link> <mhz2> <period> <packet> <longest> <settle>` | The same, on two 5 GHz frequencies in turn; see below. `CAPS` lists `RECHOP`. |
 | `SPITEST <KiB> <mode>` | Known data over SPI, without the radio. Mode 1 and 2 as `link`. 3: the chip clocks itself on three unwired pins (GPIO0, 1, 23) and compares. Ends with `SPITESTEND {json}`; any byte from the host stops it. |
 | `USBTEST <KiB> <mode>` | Speed test. Mode 0: the normal reply path. 1: LL write call without flushes. 2: register writes. |
@@ -66,13 +67,38 @@ remembered; a change only writes those (`lo_hop.c`).
 If the two channels both fit into the recorded bandwidth, record them without this: the recorder can take the other channel's packet for
 its own and then stays out of step. A link with channels far apart has not been tried yet.
 
+## Memory
+
+| Board | FIFO | Block over SPI |
+| --- | --- | --- |
+| With PSRAM | the largest free block of it, so nearly all: about 8 MB or 2 MB | 16,384 bytes |
+| Without | the SRAM between the static data and `0x40820000`, about 23 to 28 KB | 4,096 bytes |
+
+The header's `fifo` and `spi`, and `MEM?`, say what a board has. Without PSRAM the FIFO holds 12 ms or so at 2 MB/s, so the host must fetch
+blocks without longer pauses; what doesn't fit is counted as lost. It has to lie there because the CPU can't reach the rest of the SRAM while
+the dump engine owns it. That part is set aside at boot, and given to the heap on a board with PSRAM.
+
+Whether a run can go on for ever is a matter of the link, not of the memory. SPI carries 3.8 to 3.9 MB/s at 33 MHz:
+
+| Everything, no squelch | needs |
+| --- | --- |
+| 4 MS/s, 4 bits | 4.1 MB/s: just too much |
+| 2 MS/s, 4 bits | 2.1 MB/s |
+| 2 MS/s, 8 bits | 4.1 MB/s: just too much |
+| 1 MS/s, 8 bits | 2.0 MB/s |
+
+2 and 1 MS/s are the 4 MS/s stream halved once or twice by filters on the chip (`decimate.h`). The middle 64 % of the band is flat within
+0.04 dB, and what folds back into it is 46 dB down or more. The gain index of every second or fourth sample is kept.
+
+The filters, a FIFO without PSRAM and the 4 KiB blocks have only been built and tested off the chip so far, not run on a board.
+
 ## SPI
 
 USB carries about 1 MB/s. With `link` 1 or 2 the frames go out over SPI instead, while the replies stay on USB. The chip is the slave (SPI2,
 mode 0): clock GPIO8, data out GPIO9, select GPIO10, ready GPIO24 (D8, D9, D10 and D5 on a Seeed XIAO). The pins are only driven during a
-recording or test. The DMA reads the PSRAM FIFO directly.
+recording or test. The DMA reads the FIFO directly.
 
-Every change of level on the ready line means that one block waits. The host then clocks exactly 16,384 bytes with one select:
+Every change of level on the ready line means that one block waits. The host then clocks exactly one block with one select: 16,384 bytes, or 4,096 without PSRAM (`spi` in the reply's header):
 
 | Offset | Bytes | Block field (little-endian) |
 | --- | --- | --- |
@@ -81,7 +107,7 @@ Every change of level on the ready line means that one block waits. The host the
 | 8 | 4 | Payload bytes; the rest of the block is filler |
 | 12 | 4 | Exclusive or of the three words above and `0x5a5aa5a5` |
 | 16 | 16 | Spare |
-| 32 | up to 16,352 | Frames, as over USB; they run on from block to block |
+| 32 | up to 16,352 (4,064) | Frames, as over USB; they run on from block to block |
 
 A block that isn't full goes out 20 ms after the last one. If the host stops early, the same bytes are offered again under the same
 number. `RECEND` comes over USB once every block has been fetched, with `spi_blocks`, `spi_cut` (stopped early) and `spi_starved` (the DMA
@@ -95,7 +121,7 @@ fell behind the clock).
   ended; otherwise the run stops with an error. So `ok` means that the sample numbering has no hidden gaps.
 - A half is cut into blocks of 64 samples. Blocks over the squelch are kept, with two on either side. The floor is the 25th percentile
   of the block powers in a snapshot taken just before the run.
-- Kept blocks are packed to 8 bits in place and go to a FIFO in PSRAM by DMA. If it is full, frames are dropped and counted.
+- Kept blocks are packed to 8 bits in place and go to the FIFO by DMA. If it is full, frames are dropped and counted.
 - With 4 bits, each block's step size follows its largest value, in steps of 3 dB at 4 MS/s and
   6 dB at the faster rates, so a weak burst on its own keeps most of its
   detail. The rounding noise is about 20 dB below a block's strongest signal (15 dB for the weakest ones), against 20 to 48 dB with 8 bits:
