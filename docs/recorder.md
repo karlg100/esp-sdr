@@ -10,6 +10,7 @@ It needs a C5 with PSRAM (tested with an 8 MB ESP32-C5HR8) and the native USB po
 | Command | Meaning |
 | --- | --- |
 | `REC <ms> <rate_code> [squelch] [bits] [burst] [link]` | Record for `ms` milliseconds (0: until any byte from the host). `rate_code` 2 to 5: 20, 10, 8, 4 MS/s. `squelch`: tenths of a dB above the noise floor; 0 or none keeps everything. `bits`: 8 (default), or 4 at 8 and 4 MS/s, which takes half the room (10 MS/s is accepted, but a long signal loses about a third there). `burst` (needs a squelch): keep only about the first so many microseconds of each burst, rounded up to blocks of 64 samples; what is cut counts neither as kept nor as lost. `CAPS` lists `REC4` when `bits` and `burst` are known. `link`: 0 sends the frames over USB, 1 over SPI, 2 over SPI with data half a clock earlier. `CAPS` lists `SPI` when that is possible. |
+| `REC <ms> <rate_code> <squelch> <bits> <burst> <link> <mhz2> <period> <packet> <longest> <settle>` | The same, on two 5 GHz frequencies in turn; see below. `CAPS` lists `RECHOP`. |
 | `SPITEST <KiB> <mode>` | Known data over SPI, without the radio. Mode 1 and 2 as `link`. 3: the chip clocks itself on three unwired pins (GPIO0, 1, 23) and compares. Ends with `SPITESTEND {json}`; any byte from the host stops it. |
 | `USBTEST <KiB> <mode>` | Speed test. Mode 0: the normal reply path. 1: LL write call without flushes. 2: register writes. |
 | `MEM?` | Free internal RAM, PSRAM and FIFO size, as JSON |
@@ -29,7 +30,7 @@ Tuning, gain and bandwidth stay as set. Any byte from the host ends a recording 
 | 8 | 8 | Index of the first sample since the start of the run |
 | 16 | 2 | Samples in the frame |
 | 18 | 1 | Gain index of the first sample |
-| 19 | 1 | Bit 0: samples before this frame were lost, not merely quiet |
+| 19 | 1 | Bit 0: samples before this frame were lost, not merely quiet. Bit 1: received on the second frequency |
 | 20 | 4 | Sum of the payload's 32-bit words |
 | 24 | 4 | Samples lost so far |
 | 28 | 4 | Spare |
@@ -43,6 +44,27 @@ The payload follows, one byte a sample: I in the low half, −Q in the high half
 3 s), `stall` (the receiver stood still) or `dma` (a transfer never ended). `samples` is the length of the run (the last 128 to 191 samples received are held back for the squelch and not counted), `kept` what passed the squelch, `lost` what passed but could not be stored, `unfinished` how many
 halves ran out of CPU time, `dma_retries` how many transfers were started again after 0.5 ms, `kcycles` where the
 processing time went, in thousands of cycles: idle, squelch, selection, packing with storing, USB.
+
+## Two frequencies in turn
+
+Some links send every packet on the other one of two channels, too far apart for one recording. With `mhz2` the recorder follows them: it
+starts on the tuned frequency and changes after each packet. Both frequencies lie between 5150 and 5900 MHz, the rate is 8 or 4 MS/s
+(code 4 or 5), and the times are in microseconds:
+
+- `period`: from the start of a packet to the start of the next one, on the other frequency (2,500 to 100,000).
+- `packet`: a burst at least this long is a packet; shorter ones are ignored. 0 changes by the clock alone.
+- `longest`: how long after a packet's start the change comes, so more than the longest packet with its answer.
+- `settle`: what to leave out after a change, while the synthesizer settles. 40 µs were enough.
+
+After the first packet the changes run by the clock, and each packet heard within 1/16 of a period of its place corrects it. After six places
+without a packet the recorder stays where it is until it hears one. The reply's header has `mhz2`, `floor2_dbfs` and `dc2` too, and
+`RECEND` has `hops` and `hop_max` (the longest change, in CPU cycles).
+
+The dump engine keeps running. The PHY tunes both frequencies the ordinary way before the run and the synthesizer's registers are
+remembered; a change only writes those (`lo_hop.c`).
+
+If the two channels both fit into the recorded bandwidth, record them without this: the recorder can take the other channel's packet for
+its own and then stays out of step. A link with channels far apart has not been tried yet.
 
 ## SPI
 
@@ -80,6 +102,9 @@ fell behind the clock).
   something weak beside something strong suffers most.
 - Interrupts are off during a run, and the heap in the lent SRAM block is out of reach. Everything needed lives below `0x40820000`: in the
   scratch memory of `SPEC`, and in IRAM.
+
+- The Wi-Fi MAC's reception is off during a run. Its receive buffers and their descriptors lie in the lent block; before this was done, about
+  1 run in 20 ended with a restart of the chip (a broken heap), and `SURVEY` could go deaf until one. 150 runs of 0.7 s since: none.
 
 ## Measured
 
