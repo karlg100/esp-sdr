@@ -1,4 +1,4 @@
-/* Gap-free I/Q recorder for the ESP32-C5: SRAM bank rotation -> packing and squelch -> PSRAM FIFO -> USB or SPI.
+/* Gap-free I/Q recorder for the ESP32-C5: SRAM bank rotation -> packing and squelch -> FIFO -> USB or SPI.
  *
  * A snapshot (CAP16) fills 16,380 samples of SRAM, stops, and spends ~45 ms on USB: it hears 2-8 % of the time. Here the
  * dump engine never stops. It writes a 16,384-sample ring, and the memory behind the ring is swapped every 8192 samples
@@ -21,6 +21,9 @@
  * which USB drains at its own pace meanwhile. With 4 bits a sample, every block gets its own step size, taken from its largest
  * value, so a weak burst on its own keeps its detail and only what is weak beside something strong gets coarser. When the FIFO is full, frames are dropped and counted, never blocked on.
  *
+ * Without PSRAM the FIFO is what is left of SRAM below 0x40820000, some 24 KiB: enough to bridge a few milliseconds, so the way
+ * out has to keep up. For that the 4 MS/s stream can be halved once or twice before the squelch (decimate.h).
+ *
  * With a second frequency the receiver follows a link that sends its packets on two in turn. The engine keeps running, so the
  * sample numbers go on; only the synthesizer changes (lo_hop.c). See follow() for when. */
 #include "recorder.h"
@@ -34,7 +37,11 @@
 #include "esp_cache.h"
 #include "esp_cpu.h"
 #include "esp_heap_caps.h"
+#include "esp_heap_caps_init.h"
+#include "esp_memory_utils.h"
+#if CONFIG_SPIRAM
 #include "esp_psram.h"
+#endif
 #include "esp_rom_sys.h"
 #include "esp_private/gdma.h"
 #include "esp_system.h"
@@ -50,11 +57,17 @@
 #include "soc/timer_group_struct.h"
 #include "spectrum.h"
 #include "spi_link.h"
+#define DECIMATE_HOT IRAM_ATTR
+#include "decimate.h"
 
 #define BANK_A       0x40820000u
 #define BANK_B       0x40840000u
 #define BANK_B_WORDS 10240u
 SOC_RESERVE_MEMORY_REGION(BANK_B, BANK_B + BANK_B_WORDS * 4u, c5_rec_bank);
+/* From the end of the static data to the engine's first bank: the FIFO without PSRAM. With PSRAM it goes back to the heap. */
+extern uint8_t _heap_start;
+#define LOW_END BANK_A
+SOC_RESERVE_MEMORY_REGION((intptr_t)&_heap_start, LOW_END, c5_rec_low);
 
 #define RING       16384u
 #define RING_MASK  (RING - 1u)
@@ -69,15 +82,16 @@ SOC_RESERVE_MEMORY_REGION(BANK_B, BANK_B + BANK_B_WORDS * 4u, c5_rec_bank);
 #define BLK        64u /* samples per squelch block */
 #define PAD        2u  /* blocks kept before and after a hot one */
 /* Longest frame in blocks, by rate code. A frame has to reach PSRAM before its bank leaves, so the fast rates need short ones. */
-static const uint8_t frame_blks[] = {0, 0, 16, 32, 32, 32};
+static const uint8_t frame_blks[] = {0, 0, 16, 32, 32, 32, 32, 32};
 /* Every how manyth sample the squelch looks at: 8 at 20 MS/s, where there is no time for 4. */
-static const uint8_t power_step[] = {0, 0, 8, 4, 4, 4};
+static const uint8_t power_step[] = {0, 0, 8, 4, 4, 4, 4, 4};
 #define MAX_BLKS   ((HALF + LATE_LIMIT + 64u + (PAD + 1u) * BLK) / BLK + 1u)
 #define SCALES     12u  /* step sizes for 4-bit samples: 2 * sqrt(2)^k, in units of the 10-bit samples */
 #define DMA_CYCLES_PER_BYTE 9 /* to PSRAM at 80 MHz quad: about 35 MB/s, with margin */
 #define DMA_LIMIT   (CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 500u) /* cycles: 0.5 ms */
 #define DMA_RETRIES 20u
 #define STASH      ((PAD + 1u) * BLK)
+#define FIFO_LEAST 12288u /* two small SPI blocks and the longest frame */
 
 #define DUMP_CTRL   0x600a9004u
 #define DUMP_MODE   0x600a9008u /* write index in the low bits */
@@ -115,6 +129,7 @@ typedef struct {
 
 typedef struct {
     unsigned rate, hz, bits;
+    unsigned stages; /* halvings after the engine, which then runs at 4 MS/s */
     unsigned burst; /* blocks to keep of each burst, 0 = all */
     unsigned link;  /* 0: USB, 1: SPI, 2: SPI with early data */
     uint64_t want; /* samples, 0 = until the host sends a byte */
@@ -136,7 +151,7 @@ typedef struct {
 #define B_VOID 128u /* the synthesizer was settling */
 
 enum { FAIL_NONE, FAIL_LATE, FAIL_START, FAIL_END, FAIL_HOST, FAIL_STALL, FAIL_DMA };
-enum { ST_IDLE, ST_POWER, ST_SELECT, ST_PACK, ST_READY };
+enum { ST_IDLE, ST_POWER, ST_SELECT, ST_PACK, ST_READY, ST_DECIMATE };
 enum { DMA_IDLE, DMA_STORE, DMA_FETCH };
 
 /* Everything touched while the radio owns bank B's block. Borrowed from the spectrum command's static work area. */
@@ -162,6 +177,11 @@ typedef struct {
     /* result */
     uint32_t fail, detail, units, late_max, frames, slice_max, lost, fifo_max, unfinished;
     uint64_t index, kept, elapsed_us, sent;
+    /* decimation: the half as received, and what was left over for the next one */
+    decimate_t dec;
+    uint32_t carry[DECIMATE_PIECE];
+    uint32_t *raw;
+    unsigned raw_n, raw_at, carry_n;
     bool by_host, heap_hit;
     /* half in process */
     uint32_t *p;
@@ -186,12 +206,15 @@ static const recorder_hooks_t *hook;
 static rec_t *R;
 static uint8_t *fifo;
 static uint32_t fifo_size;
+static unsigned spi_block; /* spi_block: small if the FIFO is */
 static gdma_channel_handle_t dma_tx, dma_rx;
 static int dma_ch;
 static SemaphoreHandle_t finished;
 
 static void reply(const char *s) { (void)burst_serial_send(s, strlen(s)); }
 bool recorder_available(void) { return fifo != NULL; }
+
+void *recorder_spare(size_t bytes) { return fifo && !esp_ptr_external_ram(fifo) && fifo_size >= bytes ? fifo : NULL; }
 
 /* ---- DMA between SRAM and PSRAM; polled, one transfer at a time ---- */
 
@@ -301,8 +324,9 @@ static void spi_poll(void) {
         }
     }
     if (!R->fifo_used) return;
-    if (R->fifo_used < SPI_LINK_PAYLOAD && esp_timer_get_time() < R->flush_at) return;
-    spi_link_arm(l, fifo, fifo_size, R->fifo_tail, R->fifo_used < SPI_LINK_PAYLOAD ? R->fifo_used : SPI_LINK_PAYLOAD);
+    const uint32_t payload = l->block - SPI_LINK_HEADER;
+    if (R->fifo_used < payload && esp_timer_get_time() < R->flush_at) return;
+    spi_link_arm(l, fifo, fifo_size, R->fifo_tail, R->fifo_used < payload ? R->fifo_used : payload);
 }
 
 static void out_poll(void) {
@@ -445,6 +469,15 @@ static void next_frame(void) {
 static void give_up(void) {
     unsigned rest = R->decide;
     if (R->state == ST_READY) return;
+    if (R->state == ST_DECIMATE) { /* the numbering goes on without this half */
+        const unsigned n = R->raw_n >> R->cfg.stages;
+        lose(R->stash_n + n);
+        R->index += n;
+        R->stash_n = 0;
+        R->unfinished++;
+        R->state = ST_READY;
+        return;
+    }
     if (R->state == ST_PACK) {
         rest = R->f_blks;
         for (unsigned j = R->at; j < R->decide; j++) rest += (R->hot[j] & B_KEEP) != 0;
@@ -566,9 +599,31 @@ static void hop_poll(uint64_t now, unsigned room) {
     if (spent > R->hop_max) R->hop_max = spent;
 }
 
+/* n samples at p are ready to be looked at, and there is room for STASH words before them. */
+static void take(uint32_t *p, unsigned n) {
+    p -= R->stash_n;
+    memcpy(p, R->stash, R->stash_n * 4);
+    unsigned total = n + R->stash_n;
+    R->p = p;
+    R->packed = (uint8_t *)((uintptr_t)p & ~31u);
+    R->p_index = R->index - R->stash_n;
+    R->index += n;
+    R->blks = total / BLK;
+    R->decide = R->blks - PAD; /* the last blocks wait for what follows them */
+    R->stash_n = total - R->decide * BLK;
+    memcpy(R->stash, p + R->decide * BLK, R->stash_n * 4);
+    R->at = 0;
+    R->state = ST_POWER;
+}
+
 /* One short piece of work on the finished half: never more than about 2500 cycles. */
 static void work(void) {
     switch (R->state) {
+    case ST_DECIMATE:
+        decimate_piece(&R->dec, R->raw + R->raw_at, R->raw + (R->raw_at >> R->cfg.stages), R->cfg.stages);
+        R->raw_at += DECIMATE_PIECE;
+        if (R->raw_at == R->raw_n) take(R->raw, R->raw_n >> R->cfg.stages);
+        break;
     case ST_POWER: {
         unsigned end = R->at + 4 < R->blks ? R->at + 4 : R->blks;
         /* All blocks of this piece from one frequency, or one at a time around a hop. */
@@ -694,19 +749,19 @@ static void accept(unsigned b, unsigned first, unsigned n) {
     if (!b && first + n > RING) /* A's wrapped tail: append it (the engine leaves A's upper 64 KiB alone) */
         memcpy(p + RING, p, (first + n - RING) * 4);
     p += first;
-    p -= R->stash_n;
-    memcpy(p, R->stash, R->stash_n * 4);
-    unsigned total = n + R->stash_n;
-    R->p = p;
-    R->packed = (uint8_t *)((uintptr_t)p & ~31u);
-    R->p_index = R->index - R->stash_n;
-    R->index += n;
-    R->blks = total / BLK;
-    R->decide = R->blks - PAD; /* the last blocks wait for what follows them */
-    R->stash_n = total - R->decide * BLK;
-    memcpy(R->stash, p + R->decide * BLK, R->stash_n * 4);
-    R->at = 0;
-    R->state = ST_POWER;
+    if (!R->cfg.stages) {
+        take(p, n);
+        return;
+    }
+    p -= R->carry_n; /* B's half starts 256 words in: room for this and for take() */
+    memcpy(p, R->carry, R->carry_n * 4);
+    n += R->carry_n;
+    R->raw = p;
+    R->raw_n = n & ~(DECIMATE_PIECE - 1);
+    R->raw_at = 0;
+    R->carry_n = n - R->raw_n;
+    memcpy(R->carry, p + R->raw_n, R->carry_n * 4);
+    R->state = ST_DECIMATE;
 }
 
 static void fail(uint32_t code, uint32_t detail) {
@@ -716,7 +771,7 @@ static void fail(uint32_t code, uint32_t detail) {
 
 static void run(void) {
     const uint32_t saved = REG_READ(OWNER);
-    const unsigned cycles_per_sample = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 1000000u / R->cfg.hz;
+    const unsigned cycles_per_sample = CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ * 1000000u / (R->cfg.hz << R->cfg.stages);
     unsigned irq = portSET_INTERRUPT_MASK_FROM_ISR();
     prepare_bank(0);
     prepare_bank(1);
@@ -726,7 +781,7 @@ static void run(void) {
     REG_SET_BIT(0x600a0800, 4);
     REG_CLR_BIT(0x600a20b4, 1);
     REG_WRITE(DUMP_PACK, (REG_READ(DUMP_PACK) & ~0x01ffffffu) | 24u | (25u << 6) | (26u << 12) | (27u << 18) | BIT(24));
-    REG_WRITE(DUMP_MODE, (REG_READ(DUMP_MODE) & ~0x00fe0000u) | (15u << 17) | (R->cfg.rate << 21));
+    REG_WRITE(DUMP_MODE, (REG_READ(DUMP_MODE) & ~0x00fe0000u) | (15u << 17) | ((R->cfg.stages ? 5 : R->cfg.rate) << 21));
     REG_WRITE(DUMP_CTRL, CTRL_RING | BIT(18));
     REG_WRITE(DUMP_CTRL, CTRL_RING);
     lend(saved, 1); /* bank A */
@@ -771,7 +826,7 @@ static void run(void) {
             out_poll();
             uint32_t spent = esp_cpu_get_cycle_count() - c0;
             if (!other_ready) {
-                R->cycles[state < 4 ? state : 0] += c1 - c0;
+                R->cycles[state == ST_DECIMATE ? ST_POWER : state < 4 ? state : 0] += c1 - c0;
                 R->cycles[4] += spent - (c1 - c0);
             }
             if (spent > R->slice_max) R->slice_max = spent;
@@ -823,7 +878,6 @@ stop:
     __asm__ volatile("fence rw, rw" ::: "memory");
     (void)REG_READ(OWNER);
     R->elapsed_us = esp_timer_get_time() - t0;
-    R->index -= R->stash_n; /* held back for the squelch and never sent: not part of the recording */
     portCLEAR_INTERRUPT_MASK_FROM_ISR(irq);
 }
 
@@ -832,7 +886,7 @@ static void drain(void) {
     R->cycles_left = INT32_MAX;
     R->progress = esp_timer_get_time();
     int64_t yield_at = R->progress;
-    while (R->state == ST_POWER || R->state == ST_SELECT || R->state == ST_PACK || R->dma != DMA_IDLE || R->fifo_used ||
+    while (R->state == ST_DECIMATE || R->state == ST_POWER || R->state == ST_SELECT || R->state == ST_PACK || R->dma != DMA_IDLE || R->fifo_used ||
            R->tx_len[0] || R->tx_len[1]) {
         if (R->state == ST_IDLE || R->state == ST_READY) R->flush_at = 0; /* nothing more will come to fill a block */
         dma_poll();
@@ -863,6 +917,7 @@ static void recorder_task(void *arg) {
     (void)arg;
     run();
     drain();
+    R->index -= R->stash_n; /* held back for the squelch and never sent: not part of the recording */
     xSemaphoreGive(finished);
     vTaskSuspend(NULL);
 }
@@ -876,8 +931,17 @@ static int by_value(const void *a, const void *b) {
 static bool measure(rec_config_t *c, unsigned f, float squelch_db, float *floor_dbfs) {
     const uint32_t *d;
     unsigned us;
-    const unsigned n = 16320, blocks = n / BLK, step = power_step[c->rate];
-    if (!hook->snapshot(n, c->rate, &d, &us)) return false; /* it has replied */
+    unsigned n = 16320;
+    if (!hook->snapshot(n, c->stages ? 5 : c->rate, &d, &us)) return false; /* it has replied */
+    if (c->stages) {
+        decimate_t *dec = spectrum_scratch().p; /* the recording's own state isn't there yet */
+        decimate_start(dec);
+        for (unsigned j = 0; j < n; j += DECIMATE_PIECE) decimate_piece(dec, d + j, (uint32_t *)d + (j >> c->stages), c->stages);
+        n >>= c->stages;
+        d += DECIMATE_PIECE; /* the filters' start */
+        n = (n - DECIMATE_PIECE) & ~(BLK - 1);
+    }
+    const unsigned blocks = n / BLK, step = power_step[c->rate];
     int64_t si = 0, sq = 0;
     for (unsigned j = 0; j < n; j++) {
         si += (int32_t)(d[j] << 22) >> 22;
@@ -897,13 +961,13 @@ static bool measure(rec_config_t *c, unsigned f, float squelch_db, float *floor_
     return true;
 }
 
-static const unsigned rates[] = {80000000, 40000000, 20000000, 10000000, 8000000, 4000000};
+static const unsigned rates[] = {80000000, 40000000, 20000000, 10000000, 8000000, 4000000, 2000000, 1000000};
 
 typedef struct { unsigned mhz, period_us, packet_us, longest_us, settle_us; } second_t;
 
 static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, unsigned burst_us, unsigned link, const second_t *two) {
     static const char *const names[] = {"ok", "late", "start", "end", "host", "stall", "dma"};
-    rec_config_t c = {.rate = rate, .hz = rates[rate], .bits = bits, .link = link, .want = (uint64_t)ms * (rates[rate] / 1000)};
+    rec_config_t c = {.rate = rate, .hz = rates[rate], .stages = rate > 5 ? rate - 5 : 0, .bits = bits, .link = link, .want = (uint64_t)ms * (rates[rate] / 1000)};
     if (burst_us) c.burst = (burst_us * (rates[rate] / 1000000) + BLK - 1) / BLK;
     float floor_dbfs[2] = {0};
     lo_hop_t lo[2] = {0};
@@ -930,18 +994,20 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, 
     }
     R = s.p;
     memset(R, 0, sizeof(*R));
+    spectrum_forget();
     R->cfg = c;
     for (unsigned f = 0; f < 2; f++) make_scales(R->scale[f], c.dc_i[f], c.dc_q[f]);
     memcpy(R->lo, lo, sizeof(lo));
+    decimate_start(&R->dec);
     if (two->mhz && !c.packet) R->locked = true, R->next_hop = c.period;
     R->progress = esp_timer_get_time();
     unsigned saved[2];
-    if (link) spi_link_open(&R->link, link == 2, false); /* before the reply: the host then watches the ready line */
+    if (link) spi_link_open(&R->link, spi_block, link == 2, false); /* before the reply: the host then watches the ready line */
     hook->prepare(saved);
     char h[560], second[120] = "";
     if (two->mhz) snprintf(second, sizeof(second), ",\"mhz2\":%u,\"floor2_dbfs\":%.1f,\"dc2\":[%d,%d]", two->mhz, floor_dbfs[1], c.dc_i[1], c.dc_q[1]);
     snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"burst_us\":%u,\"spi\":%u,\"fifo\":%" PRIu32 "%s}\n",
-             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs[0], c.dc_i[0], c.dc_q[0], bits, burst_us, link ? SPI_LINK_BLOCK : 0, fifo_size, second);
+             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs[0], c.dc_i[0], c.dc_q[0], bits, burst_us, link ? spi_block : 0, fifo_size, second);
     reply(h);
     for (int64_t t0 = esp_timer_get_time(); !usb_serial_jtag_ll_txfifo_writable();)
         if (esp_timer_get_time() - t0 > 1000000) { /* the host is gone: nobody to record for */
@@ -1019,19 +1085,22 @@ out:
  * three unwired pins, which checks everything but the wires and the clock. The data is a ring of 32-bit words, word k being
  * k * 2654435761; its length is no multiple of a block's payload, so blocks also cross the ring's end. */
 static void spi_test(unsigned kib, unsigned mode) {
-    const uint32_t ring = 200 * 1024;
+    const uint32_t ring = fifo_size < 256 * 1024 ? fifo_size & ~63u : 200 * 1024;
+    const bool cached = esp_ptr_external_ram(fifo);
     char h[200];
     spi_link_t *l = heap_caps_aligned_calloc(32, 1, sizeof(*l), MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    uint8_t *back = mode == 3 ? heap_caps_malloc(SPI_LINK_BLOCK, MALLOC_CAP_SPIRAM) : NULL;
-    if (mode == 3 && !back) back = fifo + ring; /* the FIFO takes all of the PSRAM, and is idle now */
-    if (!l) {
+    uint8_t *back = mode == 3 ? heap_caps_malloc(spi_block, cached ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL) : NULL;
+    if (mode == 3 && !back && cached) back = fifo + ring; /* the FIFO takes all of the PSRAM, and is idle now */
+    if (!l || (mode == 3 && !back)) {
+        free(l);
         reply("ERR rec_memory\n");
         return;
     }
+    spectrum_forget();
     for (uint32_t k = 0; k < ring / 4; k++) ((uint32_t *)fifo)[k] = k * 2654435761u;
-    esp_cache_msync(fifo, ring, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
-    spi_link_open(l, mode == 2, mode == 3);
-    snprintf(h, sizeof(h), "SPITEST {\"kib\":%u,\"mode\":%u,\"spi\":%u,\"ring\":%" PRIu32 "}\n", kib, mode, SPI_LINK_BLOCK, ring);
+    if (cached) esp_cache_msync(fifo, ring, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
+    spi_link_open(l, spi_block, mode == 2, mode == 3);
+    snprintf(h, sizeof(h), "SPITEST {\"kib\":%u,\"mode\":%u,\"spi\":%u,\"ring\":%" PRIu32 "}\n", kib, mode, spi_block, ring);
     reply(h);
     int64_t t0 = esp_timer_get_time(), last = t0, yield_at = t0;
     uint32_t left = kib * 1024, at = 0, wrong = 0;
@@ -1045,10 +1114,10 @@ static void spi_test(unsigned kib, unsigned mode) {
             last = now;
         }
         if (!l->armed && left) {
-            const uint32_t n = left > SPI_LINK_PAYLOAD ? SPI_LINK_PAYLOAD : left;
+            const uint32_t n = left > spi_block - SPI_LINK_HEADER ? spi_block - SPI_LINK_HEADER : left;
             spi_link_arm(l, fifo, ring, at, n);
             if (mode == 3) {
-                spi_link_clock_self(back, SPI_LINK_BLOCK);
+                spi_link_clock_self(back, spi_block);
                 if (memcmp(back, &l->h, sizeof(l->h))) wrong++;
                 for (uint32_t k = 0; k < n; k++) wrong += back[sizeof(l->h) + k] != fifo[(at + k) % ring];
             }
@@ -1068,7 +1137,7 @@ static void spi_test(unsigned kib, unsigned mode) {
     spi_link_close(l);
     if (mode == 3) {
         if (back != fifo + ring) free(back);
-        else esp_cache_msync(back, SPI_LINK_BLOCK, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED); /* no late write-back into a recording */
+        else esp_cache_msync(back, spi_block, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED); /* no late write-back into a recording */
     }
     free(l);
     reply(h);
@@ -1080,9 +1149,14 @@ bool recorder_command(const char *line) {
     char extra;
     if (!strcmp(line, "MEM?")) {
         char h[160];
+#if CONFIG_SPIRAM
+        const unsigned psram = esp_psram_get_size();
+#else
+        const unsigned psram = 0;
+#endif
         snprintf(h, sizeof(h), "MEM {\"internal\":%u,\"largest\":%u,\"lowest\":%u,\"psram\":%u,\"fifo\":%" PRIu32 "}\n",
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL), (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), (unsigned)esp_psram_get_size(), fifo_size);
+                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL), psram, fifo_size);
         reply(h);
         return true;
     }
@@ -1092,29 +1166,33 @@ bool recorder_command(const char *line) {
         return true;
     }
     if (sscanf(line, "SPITEST %u %u %c", &ms, &rate, &extra) == 2 && ms && ms <= 1048576 && rate && rate <= 3) {
-        if (fifo_size < 256 * 1024 || !spi_link_available()) reply("ERR rec_no_spi\n"); /* room for the test data */
+        if (!fifo || !spi_link_available()) reply("ERR rec_no_spi\n");
         else spi_test(ms, rate);
         return true;
     }
     if (strncmp(line, "REC ", 4)) return false;
     int f = sscanf(line, "REC %u %u %u %u %u %u %u %u %u %u %u %c", &ms, &rate, &tenths, &bits, &burst_us, &link, &two.mhz, &two.period_us,
                    &two.packet_us, &two.longest_us, &two.settle_us, &extra);
-    if (f == 11 && (two.mhz < 5150 || two.mhz > 5900 || hook->frequency_mhz() < 5150 || rate < 4 || two.period_us < 2500 || two.period_us > 100000 ||
+    if (f == 11 && (two.mhz < 5150 || two.mhz > 5900 || hook->frequency_mhz() < 5150 || rate < 4 || rate > 5 || two.period_us < 2500 || two.period_us > 100000 ||
                     two.settle_us > 2000 || two.longest_us >= two.period_us || two.packet_us > two.longest_us || (two.packet_us && !tenths))) reply("ERR rec_hop\n");
-    else if (f < 2 || (f > 6 && f != 11) || link > 2 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 || burst_us > 1000000 || (burst_us && !tenths) ||
+    else if (f < 2 || (f > 6 && f != 11) || link > 2 || rate < 2 || rate > 7 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 || burst_us > 1000000 || (burst_us && !tenths) ||
         (bits != 8 && (bits != 4 || rate < 3)) /* 4 bits take too long at 20 MS/s */) reply("ERR rec_args\n");
-    else if (!fifo) reply("ERR rec_no_psram\n");
+    else if (!fifo) reply("ERR rec_memory\n");
     else if (burst_serial_port() == BURST_SERIAL_UART) reply("ERR rec_transport\n");
     else if (link && !spi_link_available()) reply("ERR rec_no_spi\n");
     else record(ms, rate, tenths / 10.0f, bits, burst_us, link, &two);
     return true;
 }
 
+void recorder_reserve(void) {
+    if (heap_caps_get_total_size(MALLOC_CAP_SPIRAM) >= 65536 && LOW_END - (uintptr_t)&_heap_start >= 1024)
+        heap_caps_add_region((intptr_t)&_heap_start, LOW_END);
+}
+
 void recorder_init(const recorder_hooks_t *hooks) {
     hook = hooks;
     size_t size = heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM);
-    if (size < 65536) return;
-    size = (size - 256) & ~31u;
+    const bool psram = size >= 65536;
     gdma_channel_alloc_config_t cfg = {0};
     if (gdma_new_ahb_channel(&cfg, &dma_tx, &dma_rx) != ESP_OK) return;
     gdma_trigger_t trig = GDMA_MAKE_TRIGGER(GDMA_TRIG_PERIPH_M2M, 0);
@@ -1129,7 +1207,16 @@ void recorder_init(const recorder_hooks_t *hooks) {
         gdma_apply_strategy(dma_tx, &strategy) != ESP_OK || gdma_apply_strategy(dma_rx, &strategy) != ESP_OK ||
         gdma_get_group_channel_id(dma_tx, NULL, &dma_ch) != ESP_OK || !finished)
         return;
-    fifo = heap_caps_aligned_alloc(32, size, MALLOC_CAP_SPIRAM);
-    if (fifo) fifo_size = size;
+    if (psram) {
+        size = (size - 256) & ~31u;
+        fifo = heap_caps_aligned_alloc(32, size, MALLOC_CAP_SPIRAM);
+    } else {
+        const uintptr_t from = ((uintptr_t)&_heap_start + 31) & ~31u;
+        size = from < LOW_END ? LOW_END - from : 0;
+        if (size >= FIFO_LEAST) fifo = (uint8_t *)from;
+    }
+    if (!fifo) return;
+    fifo_size = size;
+    spi_block = size < 4 * SPI_LINK_BLOCK ? SPI_LINK_SMALL : SPI_LINK_BLOCK;
     spi_link_init();
 }

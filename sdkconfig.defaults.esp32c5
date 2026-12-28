@@ -47,3 +47,12 @@ CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_CAPS_ALLOC=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
+# The recorder's FIFO on boards without PSRAM is what static sections leave below the RF dump bank, so keep IRAM small: ROM code
+# for the flash (the application never writes to it while recording), and no IRAM copies for interrupts during flash writes.
+CONFIG_SPI_FLASH_ROM_IMPL=y
+# CONFIG_LIBC_LOCKS_PLACE_IN_IRAM is not set
+# CONFIG_ESP_INTR_IN_IRAM is not set
+# CONFIG_GDMA_CTRL_FUNC_IN_IRAM is not set
+# CONFIG_GDMA_ISR_HANDLER_IN_IRAM is not set
+# CONFIG_SPI_SLAVE_ISR_IN_IRAM is not set
+# CONFIG_PM_SLP_SPIRAM_HALFSLEEP_ENABLED is not set

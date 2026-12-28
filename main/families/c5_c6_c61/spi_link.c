@@ -1,6 +1,6 @@
 /* SPI slave output, driven by registers and polled: it runs while the recorder keeps interrupts masked.
  *
- * SPI2's transmit DMA reads the PSRAM FIFO itself, so the CPU only builds a descriptor chain per 16 KiB block. The ready line
+ * SPI2's transmit DMA reads the FIFO itself, in PSRAM or not, so the CPU only builds a descriptor chain per block. The ready line
  * changes level each time a block is waiting. A level alone would be ambiguous: the host could still see the last block's. */
 #include "spi_link.h"
 #include <string.h>
@@ -42,8 +42,8 @@ static void pin(int number, gpio_mode_t mode, bool pull_up) {
     gpio_config(&c);
 }
 
-void spi_link_open(spi_link_t *l, bool early, bool self) {
-    *l = (spi_link_t){.self = self};
+void spi_link_open(spi_link_t *l, uint32_t block, bool early, bool self) {
+    *l = (spi_link_t){.block = block, .self = self};
     const int clock = self ? SELF_CLOCK : PIN_CLOCK, data = self ? SELF_DATA : PIN_DATA, select = self ? SELF_SELECT : PIN_SELECT;
     PERIPH_RCC_ATOMIC() {
         spi_ll_enable_bus_clock(SPI2_HOST, true);
@@ -97,7 +97,7 @@ void spi_link_arm(spi_link_t *l, const uint8_t *ring, uint32_t size, uint32_t at
     const uint32_t first = bytes > size - at ? size - at : bytes;
     d = chain(d, ring + at, first);
     d = chain(d, ring, bytes - first);
-    d = chain(d, ring, SPI_LINK_PAYLOAD - bytes); /* filler: the length never changes, so the DMA never runs dry */
+    d = chain(d, ring, l->block - SPI_LINK_HEADER - bytes); /* filler: the length never changes, so the DMA never runs dry */
     d[-1].next = NULL;
     d[-1].dw0.suc_eof = 1;
 
@@ -124,7 +124,7 @@ int spi_link_poll(spi_link_t *l) {
     if (!l->armed || !spi_ll_usr_is_done(hw)) return SPI_LINK_WAITING;
     l->armed = false;
     if (spi_ll_get_intr(hw, SPI_LL_INTR_OUT_EMPTY)) l->starved++;
-    if (spi_ll_slave_get_rcv_bitlen(hw) + 1 < SPI_LINK_BLOCK * 8) { /* some chips count one bit less */
+    if (spi_ll_slave_get_rcv_bitlen(hw) + 1 < l->block * 8) { /* some chips count one bit less */
         l->cut++;
         return SPI_LINK_CUT;
     }

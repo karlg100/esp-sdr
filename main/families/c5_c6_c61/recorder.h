@@ -13,7 +13,9 @@ typedef struct {
     void (*learn)(unsigned mhz, lo_hop_t at[2]); /* settings for hops: [0] the current frequency, where it ends up again, [1] mhz */
 } recorder_hooks_t;
 
-/* Call once at boot, after the Wi-Fi stack is up. Without PSRAM it only leaves REC unavailable. */
+/* Call first thing at boot: with PSRAM, the memory kept for the recorder goes to the heap. */
+void recorder_reserve(void);
+/* Call once at boot, after the Wi-Fi stack is up. The FIFO is as large as the PSRAM allows, or some 24 KiB of SRAM without any. */
 void recorder_init(const recorder_hooks_t *hooks);
 bool recorder_available(void);
 bool recorder_command(const char *line);

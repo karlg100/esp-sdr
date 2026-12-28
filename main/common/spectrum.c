@@ -28,20 +28,24 @@
 #endif
 #if CONFIG_IDF_TARGET_ESP32C5
 /* Heap, not static, on the C5: its static sections must end below the RF dump bank (sram_guard.ld), and the
- * 802.15.4 survey driver (zb_sniff.c) needs the room. Allocated once by spectrum_fft_init(). */
+ * 802.15.4 survey driver (zb_sniff.c) and a recorder without PSRAM need the room. Allocated once by spectrum_fft_init(). */
 #include "esp_heap_caps.h"
-static int16_t *fft_data;
+static int16_t *fft_data, *window, *twiddles;
+static uint8_t *frame;
+static bool borrowed;
 #else
 static int16_t fft_data[2 * MAX_FFT] __attribute__((aligned(16))) SPEC_STORAGE;
-#endif
 static int16_t window[MAX_FFT] SPEC_STORAGE;
+#endif
 /* Same workspace size for both detectors. Max-hold never needs floats;
  * mean accumulation retains fractional precision without extra SRAM. */
 static union {
     float mean[MAX_FFT];
     uint32_t maximum[MAX_FFT];
 } powers __attribute__((aligned(32))) SPEC_STORAGE;
+#if !CONFIG_IDF_TARGET_ESP32C5
 static uint8_t frame[HEADER_BYTES + MAX_FFT + 4] SPEC_STORAGE;
+#endif
 static unsigned setup_n;
 static bool ready;
 bool spectrum_fft_init(void);
@@ -54,14 +58,32 @@ spectrum_workspace_t spectrum_workspace(void) {
 }
 
 #if CONFIG_IDF_TARGET_ESP32C5
+void spectrum_forget(void) {
+    if (!borrowed) return;
+    dsps_fft2r_deinit_sc16();
+    ready = false;
+    setup_n = 0;
+}
 spectrum_scratch_t spectrum_scratch(void) { return (spectrum_scratch_t){&powers, sizeof(powers)}; }
 #endif
 
+#if !CONFIG_IDF_TARGET_ESP32C5
 static int16_t twiddles[MAX_FFT] __attribute__((aligned(16))) SPEC_STORAGE;
+#endif
 bool spectrum_fft_init(void) {
 #if CONFIG_IDF_TARGET_ESP32C5
-    if (!fft_data) fft_data = heap_caps_aligned_alloc(16, 2 * MAX_FFT * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!fft_data) return false;
+    if (!fft_data) {
+        const size_t samples = 2 * MAX_FFT * sizeof(int16_t), half = MAX_FFT * sizeof(int16_t);
+        const size_t all = samples + 2 * half + HEADER_BYTES + MAX_FFT + 4;
+        int16_t *p = recorder_spare(all); /* without PSRAM the heap has no piece this large, but the idle recorder has */
+        borrowed = p != NULL;
+        if (!p) p = heap_caps_aligned_alloc(16, all, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!p) return false;
+        fft_data = p;
+        window = p + 2 * MAX_FFT;
+        twiddles = window + MAX_FFT;
+        frame = (uint8_t *)(twiddles + MAX_FFT);
+    }
 #endif
     if (!ready) ready = dsps_fft2r_init_sc16(twiddles, MAX_FFT) == ESP_OK;
     return ready;
