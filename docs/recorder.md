@@ -72,7 +72,7 @@ its own and then stays out of step. A link with channels far apart has not been 
 | Board | FIFO | Block over SPI |
 | --- | --- | --- |
 | With PSRAM | the largest free block of it, so nearly all: about 8 MB or 2 MB | 16,384 bytes |
-| Without | the SRAM between the static data and `0x40820000`, about 23 to 28 KB | 4,096 bytes |
+| Without | the SRAM between the static data and `0x40820000`, about 26 KB | 4,096 bytes |
 
 The header's `fifo` and `spi`, and `MEM?`, say what a board has. Without PSRAM the FIFO holds 12 ms or so at 2 MB/s, so the host must fetch
 blocks without longer pauses; what doesn't fit is counted as lost. It has to lie there because the CPU can't reach the rest of the SRAM while
@@ -91,7 +91,13 @@ Whether a run can go on for ever is a matter of the link, not of the memory. SPI
 0.04 dB, and what folds back into it is 45 dB down or more. The gain index is that of the first of every 64 samples received. The dump engine itself doesn't filter: at 4 MS/s, and so
 at the slower rates, the noise and signals within the analog filter's 11 MHz fold in, which raises the noise by about 4 dB against 8 MS/s and more.
 
-The filters, a FIFO without PSRAM and the 4 KiB blocks have only been built and tested off the chip so far, not run on a board.
+Measured over SPI, 60 s each with no squelch, on 28 December 2026. "Without" is the same 8 MB board with `CONFIG_SPIRAM` off:
+
+| Run | lost with PSRAM | lost without |
+| --- | --- | --- |
+| 1 MS/s, 8 bits | nothing | nothing |
+| 2 MS/s, 4 bits | nothing, FIFO at most 54 KB | 0.01 to 0.05 %, when the host paused |
+| 4 MS/s, 4 bits | 4 %, from when the FIFO was full | 13 % |
 
 ## SPI
 
