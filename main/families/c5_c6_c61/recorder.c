@@ -19,7 +19,10 @@
  * Each finished half is cut into 64-sample blocks. With a squelch level, only blocks above it (and two either side) are
  * kept; without one, everything is. Kept blocks are packed to 8-bit I/Q in place and moved by DMA into a FIFO in PSRAM,
  * which USB drains at its own pace meanwhile. With 4 bits a sample, every block gets its own step size, taken from its largest
- * value, so a weak burst on its own keeps its detail and only what is weak beside something strong gets coarser. When the FIFO is full, frames are dropped and counted, never blocked on. */
+ * value, so a weak burst on its own keeps its detail and only what is weak beside something strong gets coarser. When the FIFO is full, frames are dropped and counted, never blocked on.
+ *
+ * With a second frequency the receiver follows a link that sends its packets on two in turn. The engine keeps running, so the
+ * sample numbers go on; only the synthesizer changes (lo_hop.c). See follow() for when. */
 #include "recorder.h"
 #include <inttypes.h>
 #include <math.h>
@@ -32,6 +35,7 @@
 #include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_psram.h"
+#include "esp_rom_sys.h"
 #include "esp_private/gdma.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -89,7 +93,7 @@ typedef struct __attribute__((packed, aligned(4))) {
     uint64_t index;   /* sample number since the start of the run */
     uint16_t samples; /* I, -Q pairs that follow */
     uint8_t gain;     /* gain index of the first sample */
-    uint8_t flags;    /* bit 0: samples before this frame were lost (not merely below the squelch) */
+    uint8_t flags;    /* bit 0: samples before this frame were lost (not merely below the squelch), bit 1: second frequency */
     uint32_t sum;     /* sum of the payload's little-endian 32-bit words */
     uint32_t lost;    /* samples lost so far (FIFO full or too little CPU time) */
     uint32_t spare;
@@ -114,9 +118,22 @@ typedef struct {
     unsigned burst; /* blocks to keep of each burst, 0 = all */
     unsigned link;  /* 0: USB, 1: SPI, 2: SPI with early data */
     uint64_t want; /* samples, 0 = until the host sends a byte */
-    uint32_t threshold; /* for block_power(), 0 = keep everything */
-    int dc_i, dc_q;
+    uint32_t threshold[2]; /* for block_power(), 0 = keep everything; by frequency */
+    int dc_i[2], dc_q[2];
+    /* second frequency, times in samples */
+    unsigned mhz2;            /* 0: none */
+    uint32_t period, longest; /* from packet to packet; from a packet's start to the hop */
+    uint32_t packet;          /* a burst at least this long is a packet; 0: hop every `period`, whatever is on the air */
+    uint32_t settle;          /* left out after a hop */
 } rec_config_t;
+
+#define HOPS   8u /* hops remembered until the samples around them are processed */
+#define MISSES 6u /* packets not heard until it waits for the next one */
+#define B_HOT  1u
+#define B_KEEP 2u
+#define B_SCALE(h) ((h) >> 2 & 15u)
+#define B_TWO  64u  /* second frequency */
+#define B_VOID 128u /* the synthesizer was settling */
 
 enum { FAIL_NONE, FAIL_LATE, FAIL_START, FAIL_END, FAIL_HOST, FAIL_STALL, FAIL_DMA };
 enum { ST_IDLE, ST_POWER, ST_SELECT, ST_PACK, ST_READY };
@@ -133,9 +150,15 @@ typedef struct {
     };
     frame_t head[2] __attribute__((aligned(32)));
     dma_descriptor_t out[3], in[4];
-    uint8_t hot[MAX_BLKS + PAD + 2]; /* bit 0: over the squelch, bit 1: keep, from bit 2: scale */
+    uint8_t hot[MAX_BLKS + PAD + 2]; /* B_... */
     rec_config_t cfg;
-    scale_t scale[SCALES];
+    scale_t scale[2][SCALES];
+    /* second frequency */
+    lo_hop_t lo[2];
+    uint64_t hop_at[HOPS], next_hop, start; /* start: of the burst being followed */
+    unsigned hops, two, misses, hop_max;
+    bool locked, cut, told; /* cut: the burst was under way when the receiver came; told: follow() knows about it */
+    unsigned still;
     /* result */
     uint32_t fail, detail, units, late_max, frames, slice_max, lost, fifo_max, unfinished;
     uint64_t index, kept, elapsed_us, sent;
@@ -403,13 +426,14 @@ static void lose(uint32_t samples) {
 
 /* Start on the next run of kept blocks, or finish the half. */
 static void next_frame(void) {
-    while (R->at < R->decide && !(R->hot[R->at] & 2)) R->at++;
+    while (R->at < R->decide && !(R->hot[R->at] & B_KEEP)) R->at++;
     if (R->at >= R->decide) {
         R->state = ST_READY;
         return;
     }
     unsigned n = 1;
-    while (n < frame_blks[R->cfg.rate] && R->at + n < R->decide && (R->hot[R->at + n] & 2)) n++;
+    while (n < frame_blks[R->cfg.rate] && R->at + n < R->decide && (R->hot[R->at + n] & B_KEEP) &&
+           !((R->hot[R->at + n] ^ R->hot[R->at]) & B_TWO)) n++;
     R->f_first = R->at;
     R->f_blks = n;
     R->f_done = 0;
@@ -423,7 +447,7 @@ static void give_up(void) {
     if (R->state == ST_READY) return;
     if (R->state == ST_PACK) {
         rest = R->f_blks;
-        for (unsigned j = R->at; j < R->decide; j++) rest += (R->hot[j] & 2) != 0;
+        for (unsigned j = R->at; j < R->decide; j++) rest += (R->hot[j] & B_KEEP) != 0;
     }
     lose(rest * BLK);
     R->unfinished++;
@@ -446,7 +470,7 @@ static void store_frame(void) {
         frame_t *f = &R->head[R->head_i ^= 1];
         if (four) {
             const uint32_t *w = (const uint32_t *)f->scale;
-            for (unsigned j = 0; j < sizeof(f->scale); j++) f->scale[j] = j < R->f_blks ? R->hot[R->f_first + j] >> 2 : 0;
+            for (unsigned j = 0; j < sizeof(f->scale); j++) f->scale[j] = j < R->f_blks ? B_SCALE(R->hot[R->f_first + j]) : 0;
             __asm__ volatile("" ::: "memory");
             for (unsigned j = 0; j < sizeof(f->scale) / 4; j++) R->f_sum += w[j];
         }
@@ -455,7 +479,7 @@ static void store_frame(void) {
                             .index = R->p_index + R->f_first * BLK,
                             .samples = samples,
                             .gain = R->f_gain,
-                            .flags = R->lost_pending,
+                            .flags = R->lost_pending | (R->hot[R->f_first] & B_TWO ? 2 : 0),
                             .sum = R->f_sum,
                             .lost = R->lost};
         R->lost_pending = 0;
@@ -478,30 +502,105 @@ static void store_frame(void) {
     next_frame();
 }
 
+/* Where block j of the half in process was received: 0 or B_TWO, with B_VOID while the synthesizer settled. */
+static unsigned place(unsigned j) {
+    const uint64_t first = R->p_index + j * BLK;
+    for (unsigned k = R->hops; k && k + HOPS > R->hops; k--) { /* hop k, from 1: odd ones go to the second frequency */
+        const uint64_t at = R->hop_at[(k - 1) % HOPS];
+        if (at < first + BLK) return (k & 1 ? B_TWO : 0) | (at + R->cfg.settle > first ? B_VOID : 0);
+    }
+    return 0;
+}
+
+/* A packet began at `start`. The hop is due `longest` later, and from then on every `period`, by the clock: a half is
+ * processed up to 2 ms after its samples came, which is too late to wait for each packet's end. */
+static void heard(uint64_t start) {
+    const uint64_t due = start + R->cfg.longest;
+    const int32_t period = R->cfg.period;
+    if (R->locked) {
+        int32_t off = (int32_t)(due - R->next_hop) % period;
+        if (off > period / 2) off -= period;
+        if (off < -period / 2) off += period;
+        if (off > period / 16 || off < -period / 16) return; /* something else */
+        R->next_hop += off;
+    } else {
+        R->next_hop = due; /* at once if that is over */
+        R->locked = true;
+    }
+    R->misses = 0;
+}
+
+/* Watch for packets, block by block. One that ends in PAD quiet blocks is over. */
+static void follow(unsigned j) {
+    const unsigned h = R->hot[j];
+    const uint64_t index = R->p_index + j * BLK;
+    if (h & B_VOID) {
+        R->start = 0;
+        R->cut = true;
+        R->still = 0;
+    } else if (!(h & B_HOT)) {
+        if (++R->still >= PAD) R->start = 0, R->cut = false;
+    } else {
+        R->still = 0;
+        if (!R->start) R->start = index + 1, R->told = R->cut; /* + 1: 0 means none */
+        if (!R->told && index + BLK - (R->start - 1) >= R->cfg.packet) {
+            R->told = true;
+            heard(R->start - 1);
+        }
+    }
+}
+
+/* Hop if it is time. `now`: number of the sample being written; `room`: samples left until the bank switch. */
+static void hop_poll(uint64_t now, unsigned room) {
+    if (!R->locked || now < R->next_hop || room < R->cfg.hz / 10000) return;
+    if (R->cfg.packet && ++R->misses > MISSES) { /* lost it: stay here until a packet comes by */
+        R->locked = false;
+        return;
+    }
+    const uint32_t c = esp_cpu_get_cycle_count();
+    R->hop_at[R->hops++ % HOPS] = now;
+    R->two ^= 1;
+    lo_hop_to(&R->lo[R->two]);
+    R->next_hop += R->cfg.period;
+    const uint32_t spent = esp_cpu_get_cycle_count() - c;
+    if (spent > R->hop_max) R->hop_max = spent;
+}
+
 /* One short piece of work on the finished half: never more than about 2500 cycles. */
 static void work(void) {
     switch (R->state) {
     case ST_POWER: {
         unsigned end = R->at + 4 < R->blks ? R->at + 4 : R->blks;
-        if (R->cfg.bits == 4) {
-            for (; R->at < end; R->at++) {
-                uint32_t peak, power = block_level(R->p + R->at * BLK, power_step[R->cfg.rate], R->cfg.dc_i, R->cfg.dc_q, &peak);
-                const unsigned by = R->cfg.rate < 5 ? 2 : 1; /* only 4 MS/s leaves time for the steps in between */
-                unsigned k = 0;
-                while (peak > R->scale[k].limit) k += by;
-                R->hot[R->at] = (!R->cfg.threshold || power > R->cfg.threshold) | k << 2;
-            }
-        } else for (; R->at < end; R->at++)
-            R->hot[R->at] = !R->cfg.threshold ||
-                            block_power(R->p + R->at * BLK, power_step[R->cfg.rate], R->cfg.dc_i, R->cfg.dc_q) > R->cfg.threshold;
+        /* All blocks of this piece from one frequency, or one at a time around a hop. */
+        while (R->at < end) {
+            const unsigned where = place(R->at), f = where & B_TWO ? 1 : 0, step = power_step[R->cfg.rate], stop = R->cfg.mhz2 ? R->at + 1 : end;
+            const uint32_t threshold = R->cfg.threshold[f];
+            const int dc_i = R->cfg.dc_i[f], dc_q = R->cfg.dc_q[f];
+            const scale_t *scale = R->scale[f];
+            const unsigned by = R->cfg.rate < 5 ? 2 : 1; /* only 4 MS/s leaves time for the steps in between */
+            unsigned at = R->at;
+            if (where & B_VOID) {
+                R->hot[at++] = where;
+            } else if (R->cfg.bits == 4) {
+                for (; at < stop; at++) {
+                    uint32_t peak, power = block_level(R->p + at * BLK, step, dc_i, dc_q, &peak);
+                    unsigned k = 0;
+                    while (peak > scale[k].limit) k += by;
+                    R->hot[at] = where | k << 2 | (!threshold || power > threshold ? B_HOT : 0);
+                }
+            } else for (; at < stop; at++)
+                R->hot[at] = where | (!threshold || block_power(R->p + at * BLK, step, dc_i, dc_q) > threshold ? B_HOT : 0);
+            R->at = at;
+        }
         if (R->at == R->blks) R->state = ST_SELECT;
         break;
     }
     case ST_SELECT: { /* bit 1 = keep: hot, or within PAD blocks of one */
         for (unsigned j = 0; j < R->decide; j++) {
             bool near = false;
-            for (unsigned k = 0; k <= PAD; k++) near |= R->hot[j + k] & 1;
-            if (R->hot[j] & 1) {
+            for (unsigned k = 0; k <= PAD; k++) near |= R->hot[j + k] & B_HOT;
+            if (R->cfg.packet) follow(j);
+            if (R->hot[j] & B_HOT) {
                 R->hang = PAD + 1;
             }
             if (R->hang) {
@@ -509,7 +608,7 @@ static void work(void) {
                 R->hang--;
             }
             if (R->cfg.burst) { /* a burst ends with PAD quiet blocks */
-                if (R->hot[j] & 1) {
+                if (R->hot[j] & B_HOT) {
                     R->run++;
                     R->quiet = 0;
                 } else if (++R->quiet >= PAD)
@@ -519,7 +618,7 @@ static void work(void) {
                     R->hang = 0; /* nothing of its end either */
                 }
             }
-            if (near) R->hot[j] |= 2;
+            if (near && !(R->hot[j] & B_VOID)) R->hot[j] |= B_KEEP;
         }
         R->at = 0;
         R->state = ST_PACK;
@@ -534,7 +633,7 @@ static void work(void) {
         for (unsigned k = 0; k < 4 && R->f_done < R->f_blks; k++, R->f_done++) {
             unsigned b = R->f_first + R->f_done;
             if (R->cfg.bits == 4)
-                R->f_sum += block_pack4(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK), &R->scale[R->hot[b] >> 2]);
+                R->f_sum += block_pack4(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK), &R->scale[R->hot[b] & B_TWO ? 1 : 0][B_SCALE(R->hot[b])]);
             else
                 R->f_sum += block_pack(R->p + b * BLK, (uint32_t *)(R->packed + b * BLK * 2));
         }
@@ -652,6 +751,7 @@ static void run(void) {
             uint32_t c0 = esp_cpu_get_cycle_count();
             R->cycles_left = (int32_t)((HALF - done) * cycles_per_sample) - PREPARE_CYCLES;
             dma_poll();
+            if (R->cfg.mhz2 && expected != GUARD) hop_poll(R->index + done - expected, HALF - done);
             if (c0 - half_start > 4 * HALF * cycles_per_sample) { /* the engine stands still */
                 fail(FAIL_STALL, done);
                 goto stop;
@@ -718,6 +818,7 @@ static void run(void) {
     }
 stop:
     REG_WRITE(DUMP_CTRL, 0);
+    if (R->two) lo_hop_to(&R->lo[0]);
     REG_WRITE(OWNER, saved);
     __asm__ volatile("fence rw, rw" ::: "memory");
     (void)REG_READ(OWNER);
@@ -772,7 +873,7 @@ static int by_value(const void *a, const void *b) {
 }
 
 /* Noise floor and DC offset from one snapshot. The floor is the 25th percentile of block powers, so bursts don't raise it. */
-static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
+static bool measure(rec_config_t *c, unsigned f, float squelch_db, float *floor_dbfs) {
     const uint32_t *d;
     unsigned us;
     const unsigned n = 16320, blocks = n / BLK, step = power_step[c->rate];
@@ -782,26 +883,46 @@ static bool measure(rec_config_t *c, float squelch_db, float *floor_dbfs) {
         si += (int32_t)(d[j] << 22) >> 22;
         sq += (int32_t)(d[j] << 12) >> 22;
     }
-    c->dc_i = (int)lrintf((float)si / n);
-    c->dc_q = (int)lrintf((float)sq / n);
+    const int dc_i = (int)lrintf((float)si / n);
+    const int dc_q = (int)lrintf((float)sq / n);
+    c->dc_i[f] = dc_i;
+    c->dc_q[f] = dc_q;
     uint32_t *power = (uint32_t *)d; /* in place: block j's result lands in words already read */
-    for (unsigned j = 0; j < blocks; j++) power[j] = block_power(d + j * BLK, step, c->dc_i, c->dc_q);
+    for (unsigned j = 0; j < blocks; j++) power[j] = block_power(d + j * BLK, step, dc_i, dc_q);
     qsort(power, blocks, sizeof(*power), by_value);
     float floor = power[blocks / 4] ? power[blocks / 4] : 1;
     *floor_dbfs = 10 * log10f(floor / (BLK / step) / (512.0f * 512.0f));
     float t = squelch_db > 0 ? floor * powf(10, squelch_db / 10) : 0;
-    c->threshold = t > 4e9f ? 4000000000u : t > 0 && t < 1 ? 1 : (uint32_t)t;
+    c->threshold[f] = t > 4e9f ? 4000000000u : t > 0 && t < 1 ? 1 : (uint32_t)t;
     return true;
 }
 
 static const unsigned rates[] = {80000000, 40000000, 20000000, 10000000, 8000000, 4000000};
 
-static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, unsigned burst_us, unsigned link) {
+typedef struct { unsigned mhz, period_us, packet_us, longest_us, settle_us; } second_t;
+
+static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, unsigned burst_us, unsigned link, const second_t *two) {
     static const char *const names[] = {"ok", "late", "start", "end", "host", "stall", "dma"};
     rec_config_t c = {.rate = rate, .hz = rates[rate], .bits = bits, .link = link, .want = (uint64_t)ms * (rates[rate] / 1000)};
     if (burst_us) c.burst = (burst_us * (rates[rate] / 1000000) + BLK - 1) / BLK;
-    float floor_dbfs;
-    if (!measure(&c, squelch_db, &floor_dbfs)) return;
+    float floor_dbfs[2] = {0};
+    lo_hop_t lo[2] = {0};
+    if (two->mhz) {
+        const float per_us = c.hz / 1e6f;
+        c.mhz2 = two->mhz;
+        c.period = lrintf(two->period_us * per_us);
+        c.packet = lrintf(two->packet_us * per_us);
+        c.longest = lrintf(two->longest_us * per_us);
+        c.settle = lrintf(two->settle_us * per_us);
+        hook->learn(two->mhz, lo);
+        lo_hop_to(&lo[1]); /* measured as the recording will have it, not as the PHY would set it up */
+        esp_rom_delay_us(300);
+        const bool ok = measure(&c, 1, squelch_db, &floor_dbfs[1]);
+        lo_hop_to(&lo[0]);
+        esp_rom_delay_us(300);
+        if (!ok) return;
+    }
+    if (!measure(&c, 0, squelch_db, &floor_dbfs[0])) return;
     spectrum_scratch_t s = spectrum_scratch();
     if (s.size < sizeof(rec_t)) {
         reply("ERR rec_memory\n");
@@ -810,14 +931,17 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, 
     R = s.p;
     memset(R, 0, sizeof(*R));
     R->cfg = c;
-    make_scales(R->scale, c.dc_i, c.dc_q);
+    for (unsigned f = 0; f < 2; f++) make_scales(R->scale[f], c.dc_i[f], c.dc_q[f]);
+    memcpy(R->lo, lo, sizeof(lo));
+    if (two->mhz && !c.packet) R->locked = true, R->next_hop = c.period;
     R->progress = esp_timer_get_time();
     unsigned saved[2];
     if (link) spi_link_open(&R->link, link == 2, false); /* before the reply: the host then watches the ready line */
     hook->prepare(saved);
-    char h[480];
-    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"burst_us\":%u,\"spi\":%u,\"fifo\":%" PRIu32 "}\n",
-             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs, c.dc_i, c.dc_q, bits, burst_us, link ? SPI_LINK_BLOCK : 0, fifo_size);
+    char h[560], second[120] = "";
+    if (two->mhz) snprintf(second, sizeof(second), ",\"mhz2\":%u,\"floor2_dbfs\":%.1f,\"dc2\":[%d,%d]", two->mhz, floor_dbfs[1], c.dc_i[1], c.dc_q[1]);
+    snprintf(h, sizeof(h), "REC {\"mhz\":%u,\"hz\":%u,\"ms\":%u,\"squelch_db\":%.1f,\"floor_dbfs\":%.1f,\"dc\":[%d,%d],\"bits\":%u,\"burst_us\":%u,\"spi\":%u,\"fifo\":%" PRIu32 "%s}\n",
+             hook->frequency_mhz(), c.hz, ms, squelch_db, floor_dbfs[0], c.dc_i[0], c.dc_q[0], bits, burst_us, link ? SPI_LINK_BLOCK : 0, fifo_size, second);
     reply(h);
     for (int64_t t0 = esp_timer_get_time(); !usb_serial_jtag_ll_txfifo_writable();)
         if (esp_timer_get_time() - t0 > 1000000) { /* the host is gone: nobody to record for */
@@ -840,10 +964,10 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, 
              "RECEND {\"status\":\"%s\",\"detail\":%" PRIu32 ",\"halves\":%" PRIu32 ",\"samples\":%" PRIu64 ",\"us\":%" PRIu64
              ",\"kept\":%" PRIu64 ",\"lost\":%" PRIu32 ",\"unfinished\":%" PRIu32 ",\"frames\":%" PRIu32 ",\"seq\":%" PRIu32
              ",\"late_max\":%" PRIu32 ",\"slice_max\":%" PRIu32 ",\"fifo_max\":%" PRIu32 ",\"by_host\":%d,\"heap_ok\":%d,\"stack\":%u,\"dma_retries\":%u,"
-             "\"spi_blocks\":%u,\"spi_cut\":%u,\"spi_starved\":%u,"
+             "\"hops\":%u,\"hop_max\":%u,\"spi_blocks\":%u,\"spi_cut\":%u,\"spi_starved\":%u,"
              "\"kcycles\":[%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "]}\n",
              names[R->fail], R->detail, R->units, R->index, R->elapsed_us, R->kept, R->lost, R->unfinished, R->frames, R->seq,
-             R->late_max, R->slice_max, R->fifo_max, R->by_host, heap_ok, stack_left, R->dma_retries, blocks, cut, starved, R->cycles[0] / 1000, R->cycles[1] / 1000,
+             R->late_max, R->slice_max, R->fifo_max, R->by_host, heap_ok, stack_left, R->dma_retries, R->hops, R->hop_max, blocks, cut, starved, R->cycles[0] / 1000, R->cycles[1] / 1000,
              R->cycles[2] / 1000, R->cycles[3] / 1000, R->cycles[4] / 1000);
     reply(h);
     if (!heap_ok) {
@@ -952,6 +1076,7 @@ static void spi_test(unsigned kib, unsigned mode) {
 
 bool recorder_command(const char *line) {
     unsigned ms, rate, tenths = 0, bits = 8, burst_us = 0, link = 0;
+    second_t two = {0};
     char extra;
     if (!strcmp(line, "MEM?")) {
         char h[160];
@@ -972,13 +1097,16 @@ bool recorder_command(const char *line) {
         return true;
     }
     if (strncmp(line, "REC ", 4)) return false;
-    int f = sscanf(line, "REC %u %u %u %u %u %u %c", &ms, &rate, &tenths, &bits, &burst_us, &link, &extra);
-    if (f < 2 || f > 6 || link > 2 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 || burst_us > 1000000 || (burst_us && !tenths) ||
+    int f = sscanf(line, "REC %u %u %u %u %u %u %u %u %u %u %u %c", &ms, &rate, &tenths, &bits, &burst_us, &link, &two.mhz, &two.period_us,
+                   &two.packet_us, &two.longest_us, &two.settle_us, &extra);
+    if (f == 11 && (two.mhz < 5150 || two.mhz > 5900 || hook->frequency_mhz() < 5150 || rate < 4 || two.period_us < 2500 || two.period_us > 100000 ||
+                    two.settle_us > 2000 || two.longest_us >= two.period_us || two.packet_us > two.longest_us || (two.packet_us && !tenths))) reply("ERR rec_hop\n");
+    else if (f < 2 || (f > 6 && f != 11) || link > 2 || rate < 2 || rate > 5 || /* 40 MS/s leaves no time to store anything */ ms > 3600000 || tenths > 400 || burst_us > 1000000 || (burst_us && !tenths) ||
         (bits != 8 && (bits != 4 || rate < 3)) /* 4 bits take too long at 20 MS/s */) reply("ERR rec_args\n");
     else if (!fifo) reply("ERR rec_no_psram\n");
     else if (burst_serial_port() == BURST_SERIAL_UART) reply("ERR rec_transport\n");
     else if (link && !spi_link_available()) reply("ERR rec_no_spi\n");
-    else record(ms, rate, tenths / 10.0f, bits, burst_us, link);
+    else record(ms, rate, tenths / 10.0f, bits, burst_us, link, &two);
     return true;
 }
 
