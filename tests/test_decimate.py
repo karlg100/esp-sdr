@@ -71,7 +71,7 @@ int main(void) {
                     double v = 0;
                     for (int t = 0; t < pairs; t++) {
                         const int a = 2 * (int)k - old + 2 * pairs - 1 - (2 * t + 1), b = a + 2 * (2 * t + 1);
-                        v += c[t] / 32768. * ((a >= 0 ? in[q][a] : 0) + (b >= 0 ? in[q][b] : 0));
+                        v += c[t] / 1024. * ((a >= 0 ? in[q][a] : 0) + (b >= 0 ? in[q][b] : 0));
                     }
                     const int m = 2 * (int)k - old + 2 * pairs - 1;
                     v = floor(v + 0.5 * (m >= 0 ? in[q][m] : 0) + 0.5);

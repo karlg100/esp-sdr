@@ -18,7 +18,7 @@ if(IDF_TARGET STREQUAL "esp32s31")
 endif()
 set(receiver "${target_dir}/receiver.c")
 set(sources "common/burst_serial.c" "common/burst_gpio.c" "common/burst_version.c" "common/spectrum_stats.c" "common/rx_recalibration.c" "common/rx_calibration_state.c")
-set(dependencies esp_driver_gpio esp_hw_support esp_phy esp_wifi nvs_flash esp_timer esp_driver_uart esp-dsp)
+set(dependencies esp_driver_gpio esp_hw_support esp_mm spi_flash esp_phy esp_wifi nvs_flash esp_timer esp_driver_uart esp-dsp)
 option(RING_PROBE "Build bounded experimental ring diagnostics (never package)" OFF)
 if(IDF_TARGET STREQUAL "esp32c61" OR IDF_TARGET STREQUAL "esp32c6")
     list(APPEND sources "common/ring_capture.c")
@@ -58,7 +58,7 @@ elseif(IDF_TARGET STREQUAL "esp32c5" OR IDF_TARGET STREQUAL "esp32c6" OR IDF_TAR
     if(IDF_TARGET STREQUAL "esp32c5")
         # 802.15.4 survey: hardware-tested on the C5 only. (The C6 also has the radio, but needs the same static-RAM
         # trimming and duplicate-symbol handling as the C5 before it links; see sdkconfig.defaults.esp32c5.)
-        list(APPEND sources "families/c5_c6_c61/zb_sniff.c" "families/c5_c6_c61/recorder.c" "families/c5_c6_c61/spi_link.c" "families/c5_c6_c61/lo_hop.c")
+        list(APPEND sources "families/c5_c6_c61/zb_sniff.c" "families/c5_c6_c61/recorder.c" "families/c5_c6_c61/spi_link.c" "families/c5_c6_c61/lo_hop.c" "targets/esp32c5/flash_map.c")
         list(APPEND dependencies ieee802154 esp_psram esp_driver_dma esp_driver_spi esp_mm)
     endif()
     if(IDF_TARGET STREQUAL "esp32c6" AND FILTER_REGISTER_PROBE)
@@ -110,6 +110,7 @@ endforeach()
 
 if(IDF_TARGET STREQUAL "esp32c5")
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=phy_chip_set_chan_ana")
+    target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=spi_flash_mmap" "-Wl,--wrap=spi_flash_munmap") # flash_map.c
     # The PHY certification-test library (needed for the SDR's test mode) carries its own ieee802154_* test routines;
     # the real 802.15.4 driver (zb_sniff.c) comes first in link order and wins. The test-mode copies are never called.
     target_link_options(${COMPONENT_LIB} INTERFACE "-Wl,--allow-multiple-definition")

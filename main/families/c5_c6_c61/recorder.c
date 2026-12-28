@@ -214,6 +214,8 @@ static SemaphoreHandle_t finished;
 static void reply(const char *s) { (void)burst_serial_send(s, strlen(s)); }
 bool recorder_available(void) { return fifo != NULL; }
 
+void *recorder_spare(size_t bytes) { return fifo && !esp_ptr_external_ram(fifo) && fifo_size >= bytes ? fifo : NULL; }
+
 /* ---- DMA between SRAM and PSRAM; polled, one transfer at a time ---- */
 
 static void dma_link(dma_descriptor_t *d, void *buffer, unsigned bytes, bool last) {
@@ -992,6 +994,7 @@ static void record(unsigned ms, unsigned rate, float squelch_db, unsigned bits, 
     }
     R = s.p;
     memset(R, 0, sizeof(*R));
+    spectrum_forget();
     R->cfg = c;
     for (unsigned f = 0; f < 2; f++) make_scales(R->scale[f], c.dc_i[f], c.dc_q[f]);
     memcpy(R->lo, lo, sizeof(lo));
@@ -1093,6 +1096,7 @@ static void spi_test(unsigned kib, unsigned mode) {
         reply("ERR rec_memory\n");
         return;
     }
+    spectrum_forget();
     for (uint32_t k = 0; k < ring / 4; k++) ((uint32_t *)fifo)[k] = k * 2654435761u;
     if (cached) esp_cache_msync(fifo, ring, ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_UNALIGNED);
     spi_link_open(l, spi_block, mode == 2, mode == 3);

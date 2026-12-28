@@ -24,3 +24,7 @@ typedef struct {
     unsigned size;
 } spectrum_scratch_t;
 spectrum_scratch_t spectrum_scratch(void);
+/* The recorder is about to write to what recorder_spare() lent: make the tables again before the next spectrum. */
+void spectrum_forget(void);
+/* In recorder.c: its FIFO, for use between recordings, if that is in SRAM and has `bytes`; else NULL. */
+void *recorder_spare(size_t bytes);

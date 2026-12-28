@@ -32,6 +32,7 @@
 #include "esp_heap_caps.h"
 static int16_t *fft_data, *window, *twiddles;
 static uint8_t *frame;
+static bool borrowed;
 #else
 static int16_t fft_data[2 * MAX_FFT] __attribute__((aligned(16))) SPEC_STORAGE;
 static int16_t window[MAX_FFT] SPEC_STORAGE;
@@ -57,6 +58,12 @@ spectrum_workspace_t spectrum_workspace(void) {
 }
 
 #if CONFIG_IDF_TARGET_ESP32C5
+void spectrum_forget(void) {
+    if (!borrowed) return;
+    dsps_fft2r_deinit_sc16();
+    ready = false;
+    setup_n = 0;
+}
 spectrum_scratch_t spectrum_scratch(void) { return (spectrum_scratch_t){&powers, sizeof(powers)}; }
 #endif
 
@@ -67,7 +74,10 @@ bool spectrum_fft_init(void) {
 #if CONFIG_IDF_TARGET_ESP32C5
     if (!fft_data) {
         const size_t samples = 2 * MAX_FFT * sizeof(int16_t), half = MAX_FFT * sizeof(int16_t);
-        int16_t *p = heap_caps_aligned_alloc(16, samples + 2 * half + HEADER_BYTES + MAX_FFT + 4, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        const size_t all = samples + 2 * half + HEADER_BYTES + MAX_FFT + 4;
+        int16_t *p = recorder_spare(all); /* without PSRAM the heap has no piece this large, but the idle recorder has */
+        borrowed = p != NULL;
+        if (!p) p = heap_caps_aligned_alloc(16, all, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
         if (!p) return false;
         fft_data = p;
         window = p + 2 * MAX_FFT;

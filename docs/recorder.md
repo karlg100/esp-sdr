@@ -76,7 +76,7 @@ its own and then stays out of step. A link with channels far apart has not been 
 
 The header's `fifo` and `spi`, and `MEM?`, say what a board has. Without PSRAM the FIFO holds 12 ms or so at 2 MB/s, so the host must fetch
 blocks without longer pauses; what doesn't fit is counted as lost. It has to lie there because the CPU can't reach the rest of the SRAM while
-the dump engine owns it. That part is set aside at boot, and given to the heap on a board with PSRAM.
+the dump engine owns it. That part is set aside at boot, and given to the heap on a board with PSRAM. Between recordings `SPEC` keeps its buffers in it.
 
 Whether a run can go on for ever is a matter of the link, not of the memory. SPI carries 3.8 to 3.9 MB/s at 33 MHz:
 
@@ -88,7 +88,8 @@ Whether a run can go on for ever is a matter of the link, not of the memory. SPI
 | 1 MS/s, 8 bits | 2.0 MB/s |
 
 2 and 1 MS/s are the 4 MS/s stream halved once or twice by filters on the chip (`decimate.h`). The middle 64 % of the band is flat within
-0.04 dB, and what folds back into it is 46 dB down or more. The gain index of every second or fourth sample is kept.
+0.04 dB, and what folds back into it is 45 dB down or more. The gain index is that of the first of every 64 samples received. The dump engine itself doesn't filter: at 4 MS/s, and so
+at the slower rates, the noise and signals within the analog filter's 11 MHz fold in, which raises the noise by about 4 dB against 8 MS/s and more.
 
 The filters, a FIFO without PSRAM and the 4 KiB blocks have only been built and tested off the chip so far, not run on a board.
 
