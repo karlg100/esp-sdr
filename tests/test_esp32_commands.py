@@ -14,11 +14,14 @@ class ESP32Commands(unittest.TestCase):
         stub=r'''
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 bool rx_recalibration_stale(void) { return false; }
 void rx_recalibrate(unsigned mhz) {}
 #include <stdbool.h>
 static bool burst_version_command(const char *s) { return false; }
 static bool burst_gpio_command(const char *s) { return false; }
+bool burst_spi_active(void) { return false; }
+bool burst_spi_send(const void *data, size_t size) { return false; }
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdarg.h>

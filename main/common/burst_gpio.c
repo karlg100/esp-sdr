@@ -77,6 +77,10 @@ void burst_gpio_init(void) {
     }
 }
 
+void burst_gpio_take(uint64_t pins) {
+    available &= ~pins;
+}
+
 static void reply(const char *s) {
     burst_serial_send(s, strlen(s));
 }

@@ -19,3 +19,7 @@ CONFIG_ESP_SDR_UART_RX_PIN=23
 
 # CONFIG_ESP_CONSOLE_UART_DEFAULT is not set
 CONFIG_ESP_PHY_DISABLE_PLL_TRACK=y
+
+# SPI capture output does not need its driver in scarce internal RAM.
+# CONFIG_SPI_SLAVE_ISR_IN_IRAM is not set
+# CONFIG_SPI_MASTER_ISR_IN_IRAM is not set

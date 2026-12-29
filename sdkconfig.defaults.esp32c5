@@ -23,3 +23,9 @@ CONFIG_ESP_SDR_UART_ENABLED=y
 CONFIG_ESP_SDR_UART_BAUD=2000000
 CONFIG_ESP_SDR_UART_TX_PIN=11
 CONFIG_ESP_SDR_UART_RX_PIN=12
+
+# SPI capture output does not need its driver in scarce internal RAM.
+# CONFIG_SPI_SLAVE_ISR_IN_IRAM is not set
+# CONFIG_SPI_MASTER_ISR_IN_IRAM is not set
+# The driver takes about 1 KB of static RAM. The UART ring buffer functions, used only from flash code, make room for it.
+CONFIG_RINGBUF_PLACE_ISR_FUNCTIONS_INTO_FLASH=y

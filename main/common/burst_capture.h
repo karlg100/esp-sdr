@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include "burst_spi.h"
 #include "esp_rom_crc.h"
 
 static size_t packed_size(unsigned n) {
@@ -52,5 +53,6 @@ static bool burst_send_capture(unsigned n, unsigned format, uint32_t elapsed_us)
     uint32_t crc = esp_rom_crc32_le(0, (const uint8_t *)IQ_BUFFER, bytes);
     char h[96];
     snprintf(h, sizeof(h), "DATA %u %08" PRIx32 " %" PRIu32 "\n", n, crc, elapsed_us);
-    return send_bytes(h, strlen(h)) && send_bytes(IQ_BUFFER, bytes);
+    if (!send_bytes(h, strlen(h))) return false;
+    return burst_spi_active() ? burst_spi_send(IQ_BUFFER, bytes) : send_bytes(IQ_BUFFER, bytes);
 }

@@ -32,6 +32,8 @@ static unsigned sent;
 static bool send_bytes(const void *p, size_t n) { fwrite(p, 1, n, stdout); sent += n; return true; }
 static uint32_t esp_rom_crc32_le(uint32_t crc, const uint8_t *p, size_t n) { (void)p; (void)n; return crc; }
 #include "burst_capture.h"
+bool burst_spi_active(void) { return false; }
+bool burst_spi_send(const void *p, size_t n) { (void)p; (void)n; return false; }
 int main(void) {
     unsigned n, fmt;
     while (scanf("%u %u", &n, &fmt) == 2) {

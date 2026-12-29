@@ -1,6 +1,7 @@
 /* The burst protocol is shared by native USB Serial/JTAG and UART0. */
 #include "burst_serial.h"
 #include "burst_gpio.h"
+#include "burst_spi.h"
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
@@ -278,7 +279,7 @@ void burst_serial_serve(void (*handle)(char *line)) {
         if (!strcmp(line, "RELEASE")) {
             serve_reply("OK\n");
             owner = -1;
-        } else {
+        } else if (!burst_spi_command(line)) {
             handle(line);
         }
         /* Ownership covers the entire binary transaction. */

@@ -68,6 +68,8 @@ followed by exactly `ceil(samples * bits * 2 / 8)` bytes. Check the CRC32
 
 A capture is a single burst; there are gaps between captures.
 
+Payloads can also go out over SPI on every chip: `SPI CAP16 <samples> <rate>`. See [spi.md](spi.md).
+
 ### Capture start phase
 
 When `CAPS` includes `CAPPHASE`, the start of each `CAP16`/`CAP20` capture
